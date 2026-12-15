@@ -34,6 +34,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -62,9 +63,11 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
     val code by core.pairingCode.collectAsStateWithLifecycle()
     var nonce by remember { mutableStateOf(0) }
     val wd by core.wifiDirect.state.collectAsStateWithLifecycle()
+    val hs by core.hotspot.state.collectAsStateWithLifecycle()
     val lastLink by core.lastLink.collectAsStateWithLifecycle()
     var wifiOn by remember { mutableStateOf(Net.wifiEnabled(core.context)) }
     var p2pGranted by remember { mutableStateOf(WifiDirect.hasPermission(core.context)) }
+    var locationOn by remember { mutableStateOf(Net.locationEnabled(core.context)) }
 
     val p2pLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -83,25 +86,33 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
         while (true) {
             wifiOn = Net.wifiEnabled(core.context)
             p2pGranted = WifiDirect.hasPermission(core.context)
+            locationOn = Net.locationEnabled(core.context)
             delay(500)
         }
     }
 
-    // Be ready to be joined straight away: open a Wi-Fi Direct group so the
-    // scanner can connect even when there is no router or internet.
-    LaunchedEffect(wifiOn, wd.supported, wd.groupFormed, p2pGranted) {
-        if (wifiOn && wd.supported && p2pGranted && !wd.groupFormed) {
+    // Be ready to be joined straight away: open a Wi-Fi Direct group (primary)
+    // and a temporary local-only hotspot (backup) so the scanner can connect
+    // even when there is no router or internet.
+    LaunchedEffect(wifiOn, wd.supported, wd.groupFormed, wd.groupOwner, p2pGranted, hs.active) {
+        if (wifiOn && !(wd.groupFormed && wd.groupOwner) && !hs.active) {
             core.prepareDirectLink()
             delay(1500)
             // The P2P service sometimes drops the "group formed" broadcast;
             // a second look at the connection info covers that.
-            core.wifiDirect.refreshGroup()
+            if (p2pGranted) core.wifiDirect.refreshGroup()
         }
+    }
+
+    // Leaving the QR screen frees the temporary hotspot.
+    DisposableEffect(Unit) {
+        onDispose { core.stopHotspot() }
     }
 
     val payloadText = remember(
         token, nonce, state.settings.deviceName, state.settings.privateMode,
-        wd.selfAddress, wd.groupFormed, wd.groupOwner, wd.ownerIp, wifiOn
+        wd.selfAddress, wd.groupFormed, wd.groupOwner, wd.ownerIp, wifiOn,
+        hs.active, hs.ssid, hs.passphrase
     ) {
         core.json.encodeToString(
             ir.ghasedak.app.core.QrPayload.serializer(),
@@ -111,7 +122,7 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
     val bitmap = remember(payloadText) {
         Qr.encode(payloadText, 720)
     }
-    val directReady = wd.supported && wd.groupFormed && wd.groupOwner
+    val directReady = (wd.supported && wd.groupFormed && wd.groupOwner) || hs.active
     val link = lastLink
     val linkedRecently = link != null && link.incoming &&
         System.currentTimeMillis() - link.at < 120_000
@@ -193,6 +204,31 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
                     }
                 }
                 Spacer(Modifier.height(12.dp))
+            } else if (android.os.Build.VERSION.SDK_INT < 33 && !locationOn) {
+                GCard(padding = 14.dp) {
+                    Text(
+                        "برای اتصال مستقیم روی این نسخهٔ اندروید، «موقعیت مکانی» دستگاه باید روشن باشد.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.muted
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(c.primary)
+                            .clickable { Net.openLocationSettings(core.context) }
+                            .padding(vertical = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            "روشن کردن موقعیت مکانی",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = c.onPrimary
+                        )
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
             } else if (wd.supported && !p2pGranted) {
                 GCard(padding = 14.dp) {
                     Text(
@@ -242,6 +278,7 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
                         !wifiOn -> "برای اتصال، وای‌فای را روشن کن"
                         wd.supported && !p2pGranted -> "این بارکد را دستگاه مقابل اسکن کند · برای اتصال بدون مودم اجازهٔ «دستگاه‌های نزدیک» را بده"
                         directReady -> "آماده برای اتصال مستقیم (بدون مودم) · دستگاه مقابل بارکد را اسکن کند"
+                        hs.message != null -> hs.message!!
                         wd.supported -> "در حال آماده‌سازی اتصال مستقیم… چند لحظه صبر کن و بعد اسکن کن"
                         else -> "این بارکد را دستگاه مقابل اسکن کند"
                     },

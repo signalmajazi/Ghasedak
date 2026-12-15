@@ -27,6 +27,20 @@ object Net {
         "rmnet", "ccmni", "radio", "tun", "ppp", "dummy", "sit", "ip6tnl", "v4-", "clat"
     )
 
+    /**
+     * The network outgoing connections should use when it is not the system
+     * default: the temporary hotspot this phone joined (the backup link) or
+     * the Wi-Fi Direct group. Without it Android would try mobile data.
+     */
+    @Volatile
+    var boundNetwork: android.net.Network? = null
+
+    /** A fresh TCP socket pinned to [boundNetwork] when one is set. */
+    fun newSocket(): java.net.Socket {
+        val net = boundNetwork ?: return java.net.Socket()
+        return runCatching { net.socketFactory.createSocket() }.getOrNull() ?: java.net.Socket()
+    }
+
     /** Best single address to hand out (QR, discovery), or null. */
     fun localIpv4(context: Context? = null): String? = localIpv4s(context).firstOrNull()
 
@@ -134,6 +148,32 @@ object Net {
         val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         wm?.isWifiEnabled == true
     }.getOrDefault(false)
+
+    /**
+     * Android 10–12 additionally needs Location services switched on for
+     * Wi-Fi Direct (Android 13+ does not, because the app asks for the nearby
+     * devices permission without location). Returns true where it is not needed.
+     */
+    fun locationEnabled(context: Context): Boolean = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val lm = context.applicationContext
+                .getSystemService(Context.LOCATION_SERVICE) as? android.location.LocationManager
+            lm?.isLocationEnabled == true
+        } else {
+            Settings.Secure.getInt(
+                context.contentResolver, Settings.Secure.LOCATION_MODE, 0
+            ) != 0
+        }
+    }.getOrDefault(true)
+
+    fun openLocationSettings(context: Context) {
+        runCatching {
+            context.startActivity(
+                Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+    }
 
     /**
      * Opens the system Wi-Fi switch. Since Android 10 an app can no longer

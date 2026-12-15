@@ -1,6 +1,7 @@
 package ir.ghasedak.app.data
 
 import android.content.Context
+import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
@@ -11,6 +12,7 @@ import ir.ghasedak.app.core.QrPayload
 import ir.ghasedak.app.core.UpdateMeta
 import ir.ghasedak.app.net.Discovery
 import ir.ghasedak.app.net.DiscoveryPacket
+import ir.ghasedak.app.net.Hotspot
 import ir.ghasedak.app.net.Net
 import ir.ghasedak.app.net.TransferServer
 import ir.ghasedak.app.net.WifiDirect
@@ -182,6 +184,18 @@ class Core(val context: Context) {
 
     @Volatile
     private var pendingP2pToken: String = ""
+
+    /** Temporary hotspot (backup link): receiver side uses [hotspot]. */
+    val hotspot: Hotspot by lazy {
+        Hotspot(context).also { h -> h.onJoinLost = { clearHotspotNetwork() } }
+    }
+
+    /** Network of the hotspot this phone (sender) joined, kept for sending. */
+    @Volatile
+    private var hotspotNetwork: Network? = null
+
+    @Volatile
+    private var hotspotGateway: String = ""
 
     private var persistJob: Job? = null
 
@@ -870,6 +884,7 @@ class Core(val context: Context) {
         val ips = (Net.localIpv4s(context) + extras)
             .filter { it.isNotBlank() && it != "0.0.0.0" }
             .distinct()
+        val hs = runCatching { hotspot.state.value }.getOrNull()
         return QrPayload(
             id = deviceId,
             name = deviceName,
@@ -879,7 +894,9 @@ class Core(val context: Context) {
             fp = fingerprint,
             versionCode = BuildConfig.VERSION_CODE,
             ips = ips,
-            p2p = wd?.selfAddress.orEmpty()
+            p2p = wd?.selfAddress.orEmpty(),
+            hs = hs?.takeIf { it.active }?.ssid.orEmpty(),
+            hp = hs?.takeIf { it.active }?.passphrase.orEmpty()
         )
     }
 
@@ -1000,11 +1017,63 @@ class Core(val context: Context) {
      */
     fun prepareDirectLink() {
         runCatching {
+            if (!Net.wifiEnabled(context)) return@runCatching
+            // Backup link: a temporary local-only hotspot that needs no router.
+            hotspot.start()
             if (WifiDirect.hasPermission(context)) {
                 wifiDirect.refreshGroup()
                 wifiDirect.ensureGroup()
             }
         }
+    }
+
+    /**
+     * Called when the QR screen is closed: frees the temporary hotspot unless
+     * someone already joined it (the OS keeps routing while we hold the
+     * network). The Wi-Fi Direct group is left as is; the system reuses it.
+     */
+    fun stopHotspot() {
+        // Keep the hotspot alive while the other phone is linked over it, so
+        // leaving the QR screen does not cut an active transfer.
+        val link = _lastLink.value
+        val recent = link != null && link.incoming &&
+            System.currentTimeMillis() - link.at < 120_000
+        if (!recent) runCatching { hotspot.stop() }
+    }
+
+    private fun clearHotspotNetwork() {
+        val old = hotspotNetwork
+        hotspotNetwork = null
+        hotspotGateway = ""
+        if (old != null && Net.boundNetwork === old) Net.boundNetwork = null
+    }
+
+    /**
+     * Joins the hotspot published in the QR code (sender side). The system
+     * shows one confirmation; returns the network and the receiver's address
+     * on it, or null when the user declined / it timed out.
+     */
+    private suspend fun joinHotspot(ssid: String, passphrase: String): Pair<Network, String>? {
+        if (ssid.isBlank()) return null
+        if (!WifiDirect.hasPermission(context)) return null
+        val deferred = CompletableDeferred<Pair<Network, String>?>()
+        withContext(Dispatchers.Main) {
+            runCatching {
+                hotspot.join(ssid, passphrase) { net, gateway ->
+                    deferred.complete(if (net != null && !gateway.isNullOrBlank()) net to gateway else null)
+                }
+            }.onFailure { deferred.complete(null) }
+        }
+        // The system prompt ("connect to this network") waits for the user.
+        val joined = withTimeoutOrNull(60_000L) { deferred.await() }
+        if (joined == null) releaseHotspotJoin()
+        return joined
+    }
+
+    /** Sender side: stops holding the joined hotspot and its bound network. */
+    fun releaseHotspotJoin() {
+        runCatching { hotspot.releaseJoin() }
+        clearHotspotNetwork()
     }
 
     /**
@@ -1020,7 +1089,7 @@ class Core(val context: Context) {
     suspend fun connectFromQr(payload: QrPayload): QrConnectResult {
         if (!Net.wifiEnabled(context)) return QrConnectResult.NeedWifi
         val peer = peerFromQr(payload)
-        // 1) Shared Wi-Fi network.
+        // 1) Already on the same Wi-Fi network.
         val direct = withContext(Dispatchers.IO) {
             runCatching { engine.handshake(peer, payload.token) }.getOrNull()
         }
@@ -1028,55 +1097,102 @@ class Core(val context: Context) {
             markLinked(direct)
             return QrConnectResult.Connected(direct)
         }
-        // 2) No shared network: join the other phone's Wi-Fi Direct group.
+        // 2) Primary direct link: join the other phone's Wi-Fi Direct group
+        //    and register with it over that private link (no router at all).
         val p2pAddress = payload.p2p
-        if (p2pAddress.isBlank()) {
-            return QrConnectResult.Failed(
-                "گوشی مقابل هنوز آمادهٔ اتصال مستقیم نشده. صفحهٔ «بارکد من» را روی آن باز کن، " +
-                    "چند لحظه صبر کن تا وای‌فای دایرکتش آماده شود و دوباره اسکن کن."
-            )
-        }
-        if (!WifiDirect.hasPermission(context)) return QrConnectResult.NeedPermission
-        val wd = runCatching { wifiDirect.state.value }.getOrNull()
-        if (wd == null || !wd.supported) {
-            return QrConnectResult.Failed(
-                "این گوشی وای‌فای دایرکت را پشتیبانی نمی‌کند. هر دو گوشی را به یک وای‌فای وصل کن."
-            )
-        }
-        val link = CompletableDeferred<PeerDevice?>()
-        pendingP2pLink = link
-        pendingP2pToken = payload.token
-        withContext(Dispatchers.Main) {
-            runCatching {
-                wifiDirect.connect(p2pAddress) { ok -> if (!ok) link.complete(null) }
-            }.onFailure { link.complete(null) }
-        }
-        var connected: PeerDevice? = null
-        try {
-            connected = withTimeoutOrNull(P2P_LINK_TIMEOUT_MS) { link.await() }
-        } finally {
-            withContext(NonCancellable) {
-                if (pendingP2pLink === link) pendingP2pLink = null
-                if (connected == null) {
-                    val groupUp = runCatching { wifiDirect.state.value.groupFormed }.getOrDefault(false)
-                    if (!groupUp) {
-                        withContext(Dispatchers.Main) { runCatching { wifiDirect.cancelConnect() } }
+        var groupUp = false
+        if (p2pAddress.isNotBlank() && WifiDirect.hasPermission(context)) {
+            val wd = runCatching { wifiDirect.state.value }.getOrNull()
+            if (wd != null && wd.supported) {
+                val link = CompletableDeferred<PeerDevice?>()
+                pendingP2pLink = link
+                pendingP2pToken = payload.token
+                withContext(Dispatchers.Main) {
+                    runCatching {
+                        wifiDirect.connect(p2pAddress) { ok -> if (!ok) link.complete(null) }
+                    }.onFailure { link.complete(null) }
+                }
+                var connected: PeerDevice? = null
+                try {
+                    connected = withTimeoutOrNull(P2P_LINK_TIMEOUT_MS) { link.await() }
+                } finally {
+                    withContext(NonCancellable) {
+                        if (pendingP2pLink === link) pendingP2pLink = null
+                        if (connected == null) {
+                            val up = runCatching { wifiDirect.state.value.groupFormed }.getOrDefault(false)
+                            if (!up) {
+                                withContext(Dispatchers.Main) { runCatching { wifiDirect.cancelConnect() } }
+                            }
+                        }
                     }
                 }
+                if (connected != null) {
+                    markLinked(connected)
+                    return QrConnectResult.Connected(connected)
+                }
+                groupUp = runCatching { wifiDirect.state.value.groupFormed }.getOrDefault(false)
             }
         }
-        if (connected != null) {
-            markLinked(connected)
-            return QrConnectResult.Connected(connected)
+        // 3) Fallback link: join the temporary hotspot of the other phone.
+        //    Android asks the user once; then both phones are on a private
+        //    local network with no internet and no router.
+        val overHotspot = tryHotspot(payload)
+        if (overHotspot != null) {
+            markLinked(overHotspot)
+            return QrConnectResult.Connected(overHotspot)
         }
-        val groupUp = runCatching { wifiDirect.state.value.groupFormed }.getOrDefault(false)
+        if (payload.hs.isNotBlank() && !WifiDirect.hasPermission(context)) {
+            return QrConnectResult.NeedPermission
+        }
         return QrConnectResult.Failed(
-            if (groupUp) {
-                "به گوشی مقابل وصل شدی، ولی قاصدک آن جواب نداد. برنامهٔ قاصدک را روی گوشی مقابل باز کن و دوباره اسکن کن."
-            } else {
-                "به گوشی مقابل وصل نشد. وای‌فای هر دو گوشی روشن باشد، صفحهٔ «بارکد من» روی گوشی مقابل باز باشد و دوباره اسکن کن."
+            when {
+                groupUp ->
+                    "به گوشی مقابل وصل شدی، ولی قاصدک آن جواب نداد. برنامهٔ قاصدک را روی گوشی مقابل باز کن و دوباره اسکن کن."
+                payload.hs.isNotBlank() || p2pAddress.isNotBlank() ->
+                    "به گوشی مقابل وصل نشد. روی هر دو گوشی وای‌فای روشن باشد، صفحهٔ «بارکد من» روی گوشی مقابل باز باشد و دوباره اسکن کن."
+                else ->
+                    "گوشی مقابل هنوز آمادهٔ اتصال مستقیم نشده. صفحهٔ «بارکد من» را روی آن باز کن، چند لحظه صبر کن و دوباره اسکن کن."
             }
         )
+    }
+
+    private suspend fun tryHotspot(payload: QrPayload): PeerDevice? {
+        if (payload.hs.isBlank()) return null
+        if (!WifiDirect.hasPermission(context)) return null
+        val joined = try {
+            joinHotspot(payload.hs, payload.hp)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            releaseHotspotJoin()
+            throw ce
+        }
+        if (joined == null) return null
+        val (network, gateway) = joined
+        hotspotNetwork = network
+        hotspotGateway = gateway
+        Net.boundNetwork = network
+        val viaHotspot = PeerDevice(
+            id = payload.id,
+            name = payload.name,
+            ip = gateway,
+            port = payload.port,
+            versionCode = payload.versionCode,
+            fingerprint = payload.fp,
+            lastSeen = System.currentTimeMillis(),
+            pairToken = payload.token,
+            altIps = listOf(gateway)
+        )
+        val linked = try {
+            withContext(Dispatchers.IO) {
+                runCatching { engine.handshake(viaHotspot, payload.token) }.getOrNull()
+            }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            releaseHotspotJoin()
+            throw ce
+        }
+        // Keep the network pinned while linked so files go over the hotspot,
+        // otherwise let the phone go back to its normal Wi-Fi.
+        if (linked == null) releaseHotspotJoin()
+        return linked
     }
 
     private fun markLinked(peer: PeerDevice) {

@@ -320,7 +320,8 @@ fun ScanScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "اگر وای‌فای مشترکی نباشد، از طریق وای‌فای دایرکت به گوشی مقابل وصل می‌شوم. وای‌فای هر دو گوشی باید روشن باشد.",
+                        "اگر وای‌فای مشترکی نباشد، اول با وای‌فای دایرکت و اگر نشد با شبکهٔ موقت گوشی مقابل وصل می‌شوم. " +
+                            "وای‌فای هر دو گوشی باید روشن باشد. اگر اندروید پرسید «به این شبکه وصل شوم؟» اجازه بده.",
                         style = MaterialTheme.typography.bodySmall,
                         color = c.muted
                     )
@@ -332,6 +333,7 @@ fun ScanScreen(
                         cooldownId = it.id
                         cooldownUntil = SystemClock.elapsedRealtime() + 2500
                     }
+                    core.releaseHotspotJoin()
                     queued = null
                     connectingTo = null
                     message = "اتصال لغو شد."

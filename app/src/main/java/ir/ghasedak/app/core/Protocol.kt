@@ -123,5 +123,8 @@ data class QrPayload(
     /** Every address this device can be reached at, best first. */
     val ips: List<String> = emptyList(),
     /** Wi-Fi Direct device address, so a phone on mobile data can join directly. */
-    val p2p: String = ""
+    val p2p: String = "",
+    /** Temporary hotspot (backup link) name and password. */
+    val hs: String = "",
+    val hp: String = ""
 )

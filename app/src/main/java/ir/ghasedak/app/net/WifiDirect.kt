@@ -77,10 +77,23 @@ class WifiDirect(context: Context) {
     var onGroupLost: (() -> Unit)? = null
 
     init {
-        channel = runCatching {
-            manager?.initialize(appContext, appContext.mainLooper) { }
-        }.getOrNull()
-        _state.value = _state.value.copy(supported = manager != null && channel != null)
+        ensureChannel()
+    }
+
+    /**
+     * The channel can be missing when the app was created before the
+     * permission was granted (or the P2P service restarted), so every call
+     * re-opens it instead of giving up for the rest of the process lifetime.
+     */
+    private fun ensureChannel(): WifiP2pManager.Channel? {
+        channel?.let { return it }
+        val m = manager ?: return null
+        val ch = runCatching {
+            m.initialize(appContext, appContext.mainLooper) { }
+        }.getOrNull() ?: return null
+        channel = ch
+        if (!_state.value.supported) _state.value = _state.value.copy(supported = true)
+        return ch
     }
 
     fun start() {
@@ -206,12 +219,24 @@ class WifiDirect(context: Context) {
      */
     fun ensureGroup() {
         val st = _state.value
-        if (!st.supported || st.groupFormed) return
+        if (!st.supported) return
         if (!Net.wifiEnabled(appContext)) {
             _state.value = st.copy(enabled = false, message = "وای‌فای خاموش است")
             return
         }
         if (!hasPermission(appContext)) return
+        if (st.groupFormed) {
+            // We are only a client in someone else's group; leave it so this
+            // phone becomes the owner the scanner joins.
+            if (!st.groupOwner && !st.registered) {
+                groupAttemptAt = System.currentTimeMillis()
+                removeGroup()
+                handler.postDelayed({
+                    if (Net.wifiEnabled(appContext) && !_state.value.groupFormed) createGroup()
+                }, 1200)
+            }
+            return
+        }
         // A createGroup that is already running must not be stacked up.
         if (System.currentTimeMillis() - groupAttemptAt < 1200 && groupAttemptAt > 0) return
         groupAttemptAt = System.currentTimeMillis()
@@ -232,7 +257,7 @@ class WifiDirect(context: Context) {
 
     fun requestInfo() {
         val m = manager ?: return
-        val c = channel ?: return
+        val c = ensureChannel() ?: return
         if (!hasPermission(appContext)) return
         requestDeviceInfo()
         runCatching {
@@ -250,7 +275,7 @@ class WifiDirect(context: Context) {
      */
     private fun requestDeviceInfo() {
         val m = manager ?: return
-        val c = channel ?: return
+        val c = ensureChannel() ?: return
         if (!hasPermission(appContext)) return
         runCatching {
             m.requestDeviceInfo(c) { device: WifiP2pDevice? ->
@@ -299,7 +324,7 @@ class WifiDirect(context: Context) {
 
     fun requestPeers() {
         val m = manager ?: return
-        val c = channel ?: return
+        val c = ensureChannel() ?: return
         if (!hasPermission(appContext)) return
         runCatching {
             m.requestPeers(c) { list ->
@@ -318,7 +343,7 @@ class WifiDirect(context: Context) {
 
     fun discover() {
         val m = manager ?: return
-        val c = channel ?: return
+        val c = ensureChannel() ?: return
         if (!hasPermission(appContext)) {
             _state.value = _state.value.copy(message = "اجازهٔ «دستگاه‌های نزدیک» لازم است")
             return
@@ -343,7 +368,7 @@ class WifiDirect(context: Context) {
 
     fun createGroup() {
         val m = manager ?: return
-        val c = channel ?: return
+        val c = ensureChannel() ?: return
         if (!Net.wifiEnabled(appContext)) {
             _state.value = _state.value.copy(enabled = false, message = "وای‌فای خاموش است")
             return
@@ -373,7 +398,7 @@ class WifiDirect(context: Context) {
 
     fun removeGroup() {
         val m = manager ?: return
-        val c = channel ?: return
+        val c = ensureChannel() ?: return
         runCatching {
             m.removeGroup(c, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
@@ -395,7 +420,7 @@ class WifiDirect(context: Context) {
 
     fun cancelConnect() {
         val m = manager ?: return
-        val c = channel ?: return
+        val c = ensureChannel() ?: return
         runCatching {
             m.cancelConnect(c, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
@@ -419,7 +444,7 @@ class WifiDirect(context: Context) {
 
     private fun connectInternal(address: String, attempt: Int, onResult: (Boolean) -> Unit) {
         val m = manager ?: run { onResult(false); return }
-        val c = channel ?: run { onResult(false); return }
+        val c = ensureChannel() ?: run { onResult(false); return }
         if (address.isBlank()) { onResult(false); return }
         if (!Net.wifiEnabled(appContext)) {
             _state.value = _state.value.copy(enabled = false, message = "وای‌فای خاموش است")
@@ -445,7 +470,7 @@ class WifiDirect(context: Context) {
                 }
 
                 override fun onFailure(reason: Int) {
-                    if (attempt < 2 && reason != WifiP2pManager.P2P_UNSUPPORTED) {
+                    if (attempt < 3 && reason != WifiP2pManager.P2P_UNSUPPORTED) {
                         handler.postDelayed({ connectInternal(address, attempt + 1, onResult) }, 1200)
                     } else {
                         _state.value = _state.value.copy(message = failureText(reason))
