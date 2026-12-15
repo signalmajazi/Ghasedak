@@ -291,7 +291,8 @@ class Core(val context: Context) {
                     }
                 }
                 if (changed) {
-                    mutateState { it.copy(knownPeers = known.values.takeLast(60)) }
+                    val trimmed = known.values.toList().takeLast(60)
+                    mutateState { it.copy(knownPeers = trimmed) }
                 }
             }
         }
