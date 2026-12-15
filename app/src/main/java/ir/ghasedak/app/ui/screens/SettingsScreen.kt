@@ -346,10 +346,21 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
 
         item {
             GCard {
-                SectionHeader(title = "درباره", icon = Icons.Rounded.Info)
+                SectionHeader(title = "درباره ما", icon = Icons.Rounded.Info)
+                Text(
+                    "قاصدک برای فرستادن و گرفتن فایل بین گوشی‌های نزدیک ساخته شده است؛ بدون اینترنت و بدون سرور.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = c.text
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "فایل‌ها مستقیم از گوشی تو به گوشی طرف مقابل می‌روند؛ روی وای‌فای مشترک یا وای‌فای دایرکت، رمزنگاری‌شده و با بررسی صحت کامل. با آن فیلم، آهنگ، عکس، برنامه و هر فایل دیگری را می‌فرستی یا دریافت می‌کنی، برای دوستان و خانواده گروه می‌سازی و با کانال بروزرسانی، نسخه‌های جدید را خودکار به بقیه می‌رسانی. هیچ نسخه‌ای از فایل‌هایت روی هیچ سروری ذخیره نمی‌شود.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = c.muted
+                )
+                DividerLine()
                 RowLabel("نسخه", Fmt.fa(BuildConfig.VERSION_NAME))
                 RowLabel("کد نسخه", Fmt.fa("${BuildConfig.VERSION_CODE}"))
-                RowLabel("بسته", BuildConfig.APPLICATION_ID)
                 DividerLine()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     val canInstall = core.context.packageManager.canRequestPackageInstalls()

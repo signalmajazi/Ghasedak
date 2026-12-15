@@ -13,9 +13,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Icon
@@ -41,6 +44,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ir.ghasedak.app.core.Fmt
 import ir.ghasedak.app.core.Qr
 import ir.ghasedak.app.data.Core
+import ir.ghasedak.app.net.WifiDirect
 import ir.ghasedak.app.ui.components.GCard
 import ir.ghasedak.app.ui.theme.LocalG
 
@@ -51,11 +55,20 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
     val token by core.token.collectAsStateWithLifecycle()
     val code by core.pairingCode.collectAsStateWithLifecycle()
     var nonce by remember { mutableStateOf(0) }
+    val wd by core.wifiDirect.state.collectAsStateWithLifecycle()
+    val lastLink by core.lastLink.collectAsStateWithLifecycle()
 
     // The token is renewed from one button only (here or on the connect
     // screen), so the code stays valid while the user walks between screens.
 
-    val payloadText = remember(token, nonce, state.settings.deviceName, state.settings.privateMode) {
+    // Be ready to be joined straight away: open a Wi-Fi Direct group so the
+    // scanner can connect even when there is no router or internet.
+    LaunchedEffect(Unit) { core.prepareDirectLink() }
+
+    val payloadText = remember(
+        token, nonce, state.settings.deviceName, state.settings.privateMode,
+        wd.selfAddress, wd.groupFormed, wd.groupOwner, wd.ownerIp
+    ) {
         core.json.encodeToString(
             ir.ghasedak.app.core.QrPayload.serializer(),
             core.qrPayload()
@@ -64,6 +77,11 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
     val bitmap = remember(payloadText) {
         Qr.encode(payloadText, 720)
     }
+    val directReady = wd.supported && wd.groupFormed && wd.groupOwner
+    val canDirect = wd.supported && WifiDirect.hasPermission(core.context)
+    val link = lastLink
+    val linkedRecently = link != null && link.incoming &&
+        System.currentTimeMillis() - link.at < 120_000
 
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -75,9 +93,34 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
         }
 
         Column(
-            Modifier.fillMaxSize().padding(horizontal = 18.dp),
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 18.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            if (linkedRecently && link != null) {
+                GCard(padding = 14.dp) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Rounded.CheckCircle, null, tint = c.success,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(Modifier.size(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "متصل شد",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = c.success
+                            )
+                            Text(
+                                Fmt.fa("«${link.peerName}» به این دستگاه متصل شد؛ حالا می‌توانید فایل بفرستید یا دریافت کنید."),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = c.muted
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+            }
+
             GCard(padding = 22.dp) {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Image(
@@ -96,7 +139,11 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "این بارکد را دستگاه مقابل اسکن کند",
+                    when {
+                        directReady -> "آماده برای اتصال مستقیم (بدون مودم) · دستگاه مقابل بارکد را اسکن کند"
+                        canDirect -> "این بارکد را دستگاه مقابل اسکن کند"
+                        else -> "این بارکد را دستگاه مقابل اسکن کند · برای اتصال بدون وای‌فای، اجازهٔ «دستگاه‌های نزدیک» را بده"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = c.muted,
                     modifier = Modifier.fillMaxWidth(),

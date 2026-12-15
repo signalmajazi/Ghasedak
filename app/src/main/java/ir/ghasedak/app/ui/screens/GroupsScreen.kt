@@ -77,21 +77,28 @@ fun GroupsScreen(core: Core, onSendToGroup: (Group) -> Unit) {
         return
     }
 
-    LazyColumn(
-        Modifier.fillMaxSize().padding(horizontal = 18.dp),
-        contentPadding = PaddingValues(top = 8.dp, bottom = 16.dp)
-    ) {
-        item {
-            Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("گروه‌ها", style = MaterialTheme.typography.headlineMedium, color = c.text)
-                Spacer(Modifier.weight(1f))
-                IconButton(onClick = { createDialog = true }) {
-                    Icon(Icons.Rounded.Add, "گروه جدید", tint = c.primary)
-                }
+    Column(Modifier.fillMaxSize()) {
+        // Fixed header: stays in place while the list scrolls.
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp)
+                .padding(vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("گروه‌ها", style = MaterialTheme.typography.headlineMedium, color = c.text)
+            Spacer(Modifier.weight(1f))
+            IconButton(onClick = { createDialog = true }) {
+                Icon(Icons.Rounded.Add, "گروه جدید", tint = c.primary)
             }
         }
-        item {
-            GCard(padding = 14.dp) {
+
+        LazyColumn(
+            Modifier.weight(1f).fillMaxWidth().padding(horizontal = 18.dp),
+            contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp)
+        ) {
+            item {
+                GCard(padding = 14.dp) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         Modifier.size(38.dp).clip(RoundedCornerShape(12.dp)).background(c.primarySoft),
@@ -143,6 +150,7 @@ fun GroupsScreen(core: Core, onSendToGroup: (Group) -> Unit) {
                 }
                 Spacer(Modifier.height(10.dp))
             }
+        }
         }
     }
 

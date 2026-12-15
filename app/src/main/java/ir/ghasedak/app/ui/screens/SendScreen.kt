@@ -161,22 +161,22 @@ fun SendScreen(
     val targets: List<PeerDevice> = selectedPeers.mapNotNull { core.resolvePeer(it) }
     val totalSize = selectedFiles.sumOf { it.size }
 
-    LazyColumn(
-        Modifier.fillMaxSize().padding(horizontal = 18.dp),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 8.dp, bottom = 16.dp)
-    ) {
-        item {
-            Text(
-                "ارسال",
-                style = MaterialTheme.typography.headlineMedium,
-                color = c.text,
-                modifier = Modifier.padding(vertical = 6.dp)
-            )
-        }
+    Column(Modifier.fillMaxSize()) {
+        // Fixed header: stays in place while the list scrolls.
+        Text(
+            "ارسال",
+            style = MaterialTheme.typography.headlineMedium,
+            color = c.text,
+            modifier = Modifier.padding(horizontal = 18.dp).padding(vertical = 6.dp)
+        )
 
-        item {
-            GCard {
-                SectionHeader(title = "چی می‌فرستی؟", icon = Icons.Rounded.UploadFile)
+        LazyColumn(
+            Modifier.weight(1f).fillMaxWidth().padding(horizontal = 18.dp),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 4.dp, bottom = 16.dp)
+        ) {
+            item {
+                GCard {
+                    SectionHeader(title = "چی می‌فرستی؟", icon = Icons.Rounded.UploadFile)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     PickerTile(
                         title = "فایل",
@@ -334,6 +334,7 @@ fun SendScreen(
                     onSent()
                 }
             )
+        }
         }
     }
 

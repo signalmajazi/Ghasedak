@@ -47,6 +47,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
@@ -56,6 +57,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import ir.ghasedak.app.core.Fmt
 import ir.ghasedak.app.data.Core
+import ir.ghasedak.app.data.Direction
 import ir.ghasedak.app.ui.screens.GroupsScreen
 import ir.ghasedak.app.ui.screens.HomeScreen
 import ir.ghasedak.app.ui.screens.LockGate
@@ -114,11 +116,40 @@ private fun AppRoot(core: Core) {
     val install by core.pendingInstall.collectAsStateWithLifecycle()
     val inbox by core.inbox.collectAsStateWithLifecycle()
     val pairRequests by core.pairRequests.collectAsStateWithLifecycle()
+    val lastLink by core.lastLink.collectAsStateWithLifecycle()
+    val transfers by core.transfers.collectAsStateWithLifecycle()
 
     LaunchedEffect(inbox.firstOrNull()?.id) {
         val message = inbox.firstOrNull()
         if (message != null && message.peerId != core.deviceId) {
             snackbar.showSnackbar("متن از ${message.peerName}: ${message.text.take(60)}")
+        }
+    }
+
+    // Both phones say "connected" as soon as the QR scan link is up: the
+    // scanner gets "you connected to X", the scanned phone gets "X connected".
+    LaunchedEffect(lastLink?.id) {
+        val link = lastLink ?: return@LaunchedEffect
+        val text = if (link.incoming) {
+            "«${link.peerName}» به این دستگاه متصل شد ✅"
+        } else {
+            "به «${link.peerName}» متصل شدید ✅"
+        }
+        snackbar.showSnackbar(text)
+    }
+
+    // When a file starts arriving, go straight to the incoming list so the
+    // receiver sees it coming and its progress.
+    val seenIncoming = remember { mutableSetOf<String>() }
+    LaunchedEffect(transfers) {
+        val activeIncoming = transfers.filter { it.direction == Direction.IN && !it.isFinished }
+        val fresh = activeIncoming.filter { seenIncoming.add(it.id) }
+        if (fresh.isEmpty()) return@LaunchedEffect
+        val entry = nav.currentBackStackEntry ?: return@LaunchedEffect
+        val resumed = entry.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        if (resumed && entry.destination.route != "transfers") {
+            core.focusTransfers(1)
+            nav.navigate("transfers") { launchSingleTop = true }
         }
     }
 

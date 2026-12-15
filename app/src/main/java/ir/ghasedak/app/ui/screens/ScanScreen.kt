@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.QrCode
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -75,6 +76,7 @@ import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import ir.ghasedak.app.core.Fmt
+import ir.ghasedak.app.core.QrPayload
 import ir.ghasedak.app.data.Core
 import ir.ghasedak.app.data.PeerDevice
 import ir.ghasedak.app.net.Net
@@ -111,6 +113,7 @@ fun ScanScreen(
         )
     }
     var handled by remember { mutableStateOf(false) }
+    var connectingTo by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var code by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
@@ -181,10 +184,21 @@ fun ScanScreen(
                     lifecycleOwner = lifecycleOwner,
                     onRequestPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
                     onError = { message = it },
-                    onPeer = { peer ->
+                    onPayload = { payload ->
                         if (!handled) {
                             handled = true
-                            onPaired(peer)
+                            message = null
+                            connectingTo = payload.name.ifBlank { "دستگاه مقابل" }
+                            scope.launch {
+                                val connected = core.connectFromQr(payload)
+                                connectingTo = null
+                                if (connected != null) {
+                                    onPaired(connected)
+                                } else {
+                                    handled = false
+                                    message = "اتصال به دستگاه مقابل برقرار نشد. وای‌فای هر دو گوشی روشن باشد، برنامهٔ قاصدک روی گوشی مقابل باز باشد و دوباره بارکد را بگیر."
+                                }
+                            }
                         }
                     }
                 )
@@ -238,6 +252,21 @@ fun ScanScreen(
             onRefresh = { core.rotateToken(); message = null }
         )
     }
+
+    val connecting = connectingTo
+    if (connecting != null) {
+        AlertDialog(
+            onDismissRequest = { },
+            title = { Text("در حال اتصال…") },
+            text = {
+                Text(
+                    Fmt.fa("اتصال به «$connecting» برقرار می‌شود. چند لحظه صبر کن…"),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = { }
+        )
+    }
 }
 
 @Composable
@@ -275,7 +304,7 @@ private fun ScanPanel(
     lifecycleOwner: androidx.lifecycle.LifecycleOwner,
     onRequestPermission: () -> Unit,
     onError: (String) -> Unit,
-    onPeer: (PeerDevice) -> Unit
+    onPayload: (QrPayload) -> Unit
 ) {
     val c = LocalG.current
     Box(
@@ -311,7 +340,7 @@ private fun ScanPanel(
                                 if (payload == null) {
                                     onError("این بارکد مربوط به قاصدک نیست")
                                 } else if (payload.id != core.deviceId) {
-                                    onPeer(core.peerFromQr(payload))
+                                    onPayload(payload)
                                 }
                             }
                             provider.unbindAll()

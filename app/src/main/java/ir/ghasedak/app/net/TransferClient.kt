@@ -272,7 +272,7 @@ class TransferClient(private val core: Core) {
      * returns the owner as a peer. The owner gets a normal pairing prompt
      * (or answers silently when the two phones already trust each other).
      */
-    fun register(ownerIp: String, myPort: Int): PeerDevice? {
+    fun register(ownerIp: String, myPort: Int, token: String = ""): PeerDevice? {
         var socket: Socket? = null
         var wire: Wire? = null
         try {
@@ -300,10 +300,11 @@ class TransferClient(private val core: Core) {
             val hello = Hello(
                 id = core.deviceId,
                 name = core.deviceName,
-                token = core.token.value,
+                token = token.ifBlank { core.token.value },
                 publicKey = core.publicKeyB64,
                 versionCode = BuildConfig.VERSION_CODE,
-                port = myPort
+                port = myPort,
+                pair = true
             )
             wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
             s.soTimeout = PAIRING_TIMEOUT_MS
@@ -336,6 +337,76 @@ class TransferClient(private val core: Core) {
                 id = ack.id,
                 name = ack.name,
                 ip = ownerIp,
+                port = serverPort,
+                versionCode = ack.versionCode,
+                lastSeen = System.currentTimeMillis(),
+                trusted = true,
+                fingerprint = Crypto.fingerprint(ack.publicKey)
+            )
+        } catch (_: Exception) {
+            return null
+        } finally {
+            runCatching { wire?.close() }
+            runCatching { socket?.close() }
+        }
+    }
+
+    /**
+     * The "I scanned your QR code" connection. Calls the scanned device on its
+     * advertised addresses and completes the encrypted hello with the token
+     * that was inside the QR code, so the other phone recognises the scan and
+     * shows "connected" without asking anything. Returns the peer with the
+     * address/port it really answered on, or null when unreachable.
+     */
+    fun handshake(peer: PeerDevice, token: String): PeerDevice? {
+        var socket: Socket? = null
+        var wire: Wire? = null
+        try {
+            if (peer.addresses().isEmpty() || peer.port <= 0) return null
+            val s = openSocket(peer, CONNECT_TIMEOUT_MS) ?: return null
+            socket = s
+            wire = Wire(s.getInputStream(), s.getOutputStream())
+            val hello = Hello(
+                id = core.deviceId,
+                name = core.deviceName,
+                token = token.ifBlank { peer.pairToken.ifBlank { core.token.value } },
+                publicKey = core.publicKeyB64,
+                versionCode = BuildConfig.VERSION_CODE,
+                port = core.port,
+                pair = true
+            )
+            wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
+            s.soTimeout = PAIRING_TIMEOUT_MS
+            val ackRaw = wire.readRaw() ?: return null
+            if (ackRaw.size > MAX_ACK_BYTES) return null
+            val ack = runCatching {
+                json.decodeFromString(HelloAck.serializer(), String(ackRaw, Charsets.UTF_8))
+            }.getOrNull() ?: return null
+            if (!ack.ok || ack.publicKey.isBlank() || ack.id.isBlank()) return null
+
+            val serverPort = ack.port.takeIf { it in 1024..65535 } ?: peer.port
+            val ip = s.inetAddress?.hostAddress ?: peer.ip
+            val salt = Crypto.sha256(
+                listOf(core.deviceId, ack.id).sorted().joinToString("|")
+            ).toByteArray(Charsets.UTF_8)
+            val key = Crypto.deriveKey(
+                core.keyPair.private,
+                Crypto.decodePublic(ack.publicKey),
+                salt
+            )
+            wire.setBox(CryptoBox(key))
+            runCatching { wire.send(Msg.BYE, "{}") }
+            core.rememberPeerAddress(
+                id = ack.id,
+                name = ack.name,
+                publicKey = ack.publicKey,
+                ip = ip,
+                port = serverPort
+            )
+            return PeerDevice(
+                id = ack.id,
+                name = ack.name,
+                ip = ip,
                 port = serverPort,
                 versionCode = ack.versionCode,
                 lastSeen = System.currentTimeMillis(),

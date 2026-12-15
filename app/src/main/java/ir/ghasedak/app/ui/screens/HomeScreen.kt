@@ -88,6 +88,7 @@ fun HomeScreen(
     val transfers by core.transfers.collectAsStateWithLifecycle()
     val state by core.state.collectAsStateWithLifecycle()
     val sessions by core.activeSessions.collectAsStateWithLifecycle()
+    val linked by core.connectedPeers.collectAsStateWithLifecycle()
 
     val incoming = transfers.filter { it.direction == Direction.IN && it.status == TransferStatus.ACTIVE }
     val outgoing = transfers.filter { it.direction == Direction.OUT && it.status == TransferStatus.ACTIVE }
@@ -98,39 +99,42 @@ fun HomeScreen(
     val progress = if (totalBytes <= 0) 0f else (doneBytes.toFloat() / totalBytes).coerceIn(0f, 1f)
     val recent = transfers.filter { it.isFinished }.take(3)
 
-    LazyColumn(
-        Modifier.fillMaxSize().padding(horizontal = 18.dp),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 8.dp, bottom = 16.dp)
-    ) {
-        item {
-            Row(
-                Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        "قاصدک",
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = c.text
-                    )
-                    Text(
-                        Fmt.fa(state.settings.deviceName.ifBlank { "دستگاه من" }),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = c.muted
-                    )
-                }
-                IconButton(onClick = onShowQr) {
-                    Icon(Icons.Rounded.QrCodeScanner, "بارکد من", tint = c.primary)
-                }
-                IconButton(onClick = onSettings) {
-                    Icon(Icons.Rounded.Settings, "تنظیمات", tint = c.muted)
-                }
+    Column(Modifier.fillMaxSize()) {
+        // Fixed header: stays in place while the list scrolls.
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp)
+                .padding(vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "قاصدک",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = c.text
+                )
+                Text(
+                    Fmt.fa(state.settings.deviceName.ifBlank { "دستگاه من" }),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = c.muted
+                )
+            }
+            IconButton(onClick = onShowQr) {
+                Icon(Icons.Rounded.QrCodeScanner, "بارکد من", tint = c.primary)
+            }
+            IconButton(onClick = onSettings) {
+                Icon(Icons.Rounded.Settings, "تنظیمات", tint = c.muted)
             }
         }
 
-        item {
-            Spacer(Modifier.height(8.dp))
-            Box(
+        LazyColumn(
+            Modifier.weight(1f).fillMaxWidth().padding(horizontal = 18.dp),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 4.dp, bottom = 16.dp)
+        ) {
+            item {
+                Spacer(Modifier.height(8.dp))
+                Box(
                 Modifier.fillMaxWidth(),
                 contentAlignment = Alignment.Center
             ) {
@@ -238,7 +242,11 @@ fun HomeScreen(
             }
         } else {
             items(peers.values.toList(), key = { it.id }) { peer ->
-                PeerRow(peer = peer, connected = sessions.containsKey(peer.id), onClick = onSend)
+                PeerRow(
+                    peer = peer,
+                    connected = sessions.containsKey(peer.id) || linked.containsKey(peer.id),
+                    onClick = onSend
+                )
                 Spacer(Modifier.height(10.dp))
             }
         }
@@ -300,6 +308,7 @@ fun HomeScreen(
                 Spacer(Modifier.height(10.dp))
             }
         }
+    }
     }
 }
 

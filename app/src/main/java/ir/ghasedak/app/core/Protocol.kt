@@ -30,7 +30,9 @@ data class Hello(
     /** A code probe: never prompt the user, just say yes or no. */
     val probe: Boolean = false,
     /** Port this device listens on, so the other side can call back. */
-    val port: Int = 0
+    val port: Int = 0,
+    /** True when this is the "I scanned your code" handshake. */
+    val pair: Boolean = false
 )
 
 @Serializable
@@ -119,5 +121,7 @@ data class QrPayload(
     val fp: String = "",
     val versionCode: Int = 0,
     /** Every address this device can be reached at, best first. */
-    val ips: List<String> = emptyList()
+    val ips: List<String> = emptyList(),
+    /** Wi-Fi Direct device address, so a phone on mobile data can join directly. */
+    val p2p: String = ""
 )

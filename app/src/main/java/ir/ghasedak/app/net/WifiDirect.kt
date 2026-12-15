@@ -38,7 +38,9 @@ data class WifiDirectState(
     val busy: Boolean = false,
     val message: String? = null,
     /** True once this phone has reached the other one inside the group. */
-    val registered: Boolean = false
+    val registered: Boolean = false,
+    /** This phone's own Wi-Fi Direct device address (goes into the QR code). */
+    val selfAddress: String = ""
 )
 
 /**
@@ -121,20 +123,18 @@ class WifiDirect(context: Context) {
                 requestPeers()
             }
             WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION -> {
-                @Suppress("DEPRECATION")
                 val self = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_DEVICE, WifiP2pDevice::class.java)
                 } else {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_DEVICE)
                 }
-                if (self != null && _state.value.message == null) {
-                    _state.value = _state.value.copy(
-                        message = when (self.status) {
-                            WifiP2pDevice.CONNECTED -> "به گروه وصل شد"
-                            else -> null
-                        }
-                    )
+                if (self != null) {
+                    val address = self.deviceAddress?.takeIf { it.isNotBlank() } ?: _state.value.selfAddress
+                    val message = if (_state.value.message == null && self.status == WifiP2pDevice.CONNECTED) {
+                        "به گروه وصل شد"
+                    } else _state.value.message
+                    _state.value = _state.value.copy(selfAddress = address, message = message)
                 }
             }
         }
@@ -164,6 +164,20 @@ class WifiDirect(context: Context) {
         if (!hasPermission()) return
         requestInfo()
         requestPeers()
+    }
+
+    /**
+     * Makes this phone ready to be joined directly: a Wi-Fi Direct group is
+     * created so the phone becomes its owner (192.168.49.1). The QR code then
+     * carries this phone's P2P address and the scanner joins without any
+     * router or internet. Does nothing when a group already exists or when the
+     * phone cannot do Wi-Fi Direct.
+     */
+    fun ensureGroup() {
+        val st = _state.value
+        if (!st.supported || !st.enabled || st.groupFormed) return
+        if (!hasPermission(appContext)) return
+        createGroup()
     }
 
     fun requestInfo() {

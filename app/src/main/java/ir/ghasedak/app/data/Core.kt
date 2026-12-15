@@ -36,6 +36,15 @@ import java.security.KeyPair
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
+/** A completed "connected" moment shown on both phones. */
+data class LinkEvent(
+    val id: Long,
+    val peerId: String,
+    val peerName: String,
+    val incoming: Boolean,
+    val at: Long = System.currentTimeMillis()
+)
+
 /** Someone on the network asks to be paired; the user decides. */
 data class PairRequest(
     val id: String,
@@ -70,6 +79,8 @@ class Core(val context: Context) {
         private const val TOKEN_TTL_MS = 10 * 60 * 1000L
         private const val TOKEN_ROTATE_MS = 5 * 60 * 1000L
         private const val P2P_OWNER_IP = "192.168.49.1"
+        private const val P2P_LINK_TIMEOUT_MS = 30_000L
+        private const val CONNECTED_KEEP_MS = 15 * 60 * 1000L
 
         @Volatile
         private var instance: Core? = null
@@ -144,6 +155,25 @@ class Core(val context: Context) {
 
     private val _pairRequests = MutableStateFlow<List<PairRequest>>(emptyList())
     val pairRequests: StateFlow<List<PairRequest>> = _pairRequests.asStateFlow()
+
+    /** Last "connected" event; both phones show it as a message. */
+    private val _lastLink = MutableStateFlow<LinkEvent?>(null)
+    val lastLink: StateFlow<LinkEvent?> = _lastLink.asStateFlow()
+
+    /** Peers this phone is currently linked with (id -> time of the link). */
+    private val _connectedPeers = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val connectedPeers: StateFlow<Map<String, Long>> = _connectedPeers.asStateFlow()
+
+    /** Which tab the transfers screen should open on (-1 = no request). */
+    private val _transfersFocus = MutableStateFlow(-1)
+    val transfersFocus: StateFlow<Int> = _transfersFocus.asStateFlow()
+
+    @Volatile
+    private var pendingP2pLink: CompletableDeferred<PeerDevice?>? = null
+
+    @Volatile
+    private var pendingP2pToken: String = ""
+
     private var persistJob: Job? = null
 
     @Volatile
@@ -336,6 +366,9 @@ class Core(val context: Context) {
                         ((it.trusted || it.pairToken.isNotBlank()) && it.lastSeen > keepTrustedUntil)
                 }
                 if (alive.size != peers.value.size) peers.value = alive
+                val links = _connectedPeers.value
+                val freshLinks = links.filterValues { it >= now - CONNECTED_KEEP_MS }
+                if (freshLinks.size != links.size) _connectedPeers.value = freshLinks
             }
         }
         scope.launch {
@@ -816,7 +849,15 @@ class Core(val context: Context) {
     }
 
     fun qrPayload(): QrPayload {
-        val ips = Net.localIpv4s(context)
+        val wd = runCatching { wifiDirect.state.value }.getOrNull()
+        val extras = buildList {
+            if (wd != null && wd.groupFormed && wd.groupOwner) {
+                add(wd.ownerIp?.takeIf { it.isNotBlank() } ?: P2P_OWNER_IP)
+            }
+        }
+        val ips = (Net.localIpv4s(context) + extras)
+            .filter { it.isNotBlank() && it != "0.0.0.0" }
+            .distinct()
         return QrPayload(
             id = deviceId,
             name = deviceName,
@@ -825,7 +866,8 @@ class Core(val context: Context) {
             token = _token.value,
             fp = fingerprint,
             versionCode = BuildConfig.VERSION_CODE,
-            ips = ips
+            ips = ips,
+            p2p = wd?.selfAddress.orEmpty()
         )
     }
 
@@ -907,26 +949,119 @@ class Core(val context: Context) {
     /**
      * Wi-Fi Direct: after the group forms, the non-owner calls the owner.
      * Retries for a while so a phone whose app is just being opened still
-     * gets found.
+     * gets found. When the group came from a QR scan the token from the code
+     * is sent along, so the owner accepts without asking anything.
      */
     private suspend fun registerWithGroupOwner(ownerIp: String) {
+        val token = pendingP2pToken
         repeat(20) {
             if (!wifiDirect.state.value.groupFormed) return
             val owner = withContext(Dispatchers.IO) {
-                runCatching { engine.registerAt(ownerIp) }.getOrNull()
+                runCatching { engine.registerAt(ownerIp, token) }.getOrNull()
             }
             if (owner != null) {
                 val fresh = owner.copy(lastSeen = System.currentTimeMillis(), trusted = true)
                 peers.value = peers.value + (fresh.id to fresh)
                 runCatching { discovery.inject(fresh) }
                 wifiDirect.markRegistered()
+                val link = pendingP2pLink
+                pendingP2pLink = null
+                link?.complete(fresh)
+                // A QR scan announces in connectFromQr; the manual Direct tab
+                // path has nobody else to announce for it.
+                if (link == null) announceLink(fresh.id, fresh.name, incoming = false)
                 return
             }
             delay(2500)
         }
         if (wifiDirect.state.value.groupFormed) {
             wifiDirect.setMessage("به گوشی مقابل وصل نشد؛ برنامهٔ قاصدک را روی آن باز کن و دوباره امتحان کن")
+            pendingP2pLink?.complete(null)
         }
+    }
+
+    /**
+     * Called from the QR screen: make this phone ready to be joined straight
+     * away by opening a Wi-Fi Direct group (it becomes the group owner at
+     * 192.168.49.1). The QR code then includes the P2P address and the
+     * scanner joins without any router or internet.
+     */
+    fun prepareDirectLink() {
+        runCatching {
+            if (WifiDirect.hasPermission(context)) wifiDirect.ensureGroup()
+        }
+    }
+
+    /**
+     * ShareIt-style connect right after a QR scan:
+     * 1) try the addresses in the code directly (same Wi-Fi / hotspot);
+     * 2) if that fails, join the Wi-Fi Direct group the other phone opened
+     *    and register with it over that link.
+     * Returns the connected peer (address and port verified) or null.
+     */
+    suspend fun connectFromQr(payload: QrPayload): PeerDevice? {
+        val peer = peerFromQr(payload)
+        // 1) Shared Wi-Fi network.
+        val direct = withContext(Dispatchers.IO) {
+            runCatching { engine.handshake(peer, payload.token) }.getOrNull()
+        }
+        if (direct != null) {
+            markLinked(direct)
+            return direct
+        }
+        // 2) No shared network: join the other phone's Wi-Fi Direct group.
+        val p2pAddress = payload.p2p
+        if (p2pAddress.isNotBlank() &&
+            WifiDirect.hasPermission(context) &&
+            wifiDirect.state.value.supported
+        ) {
+            val link = CompletableDeferred<PeerDevice?>()
+            pendingP2pLink = link
+            pendingP2pToken = payload.token
+            withContext(Dispatchers.Main) {
+                runCatching { wifiDirect.connect(p2pAddress) }
+            }
+            val result = withTimeoutOrNull(P2P_LINK_TIMEOUT_MS) { link.await() }
+            if (pendingP2pLink === link) pendingP2pLink = null
+            if (result != null) {
+                markLinked(result)
+                return result
+            }
+            withContext(Dispatchers.Main) {
+                runCatching { wifiDirect.cancelConnect() }
+            }
+        }
+        return null
+    }
+
+    private fun markLinked(peer: PeerDevice) {
+        val fresh = peer.copy(lastSeen = System.currentTimeMillis(), trusted = true)
+        peers.value = peers.value + (fresh.id to fresh)
+        runCatching { discovery.inject(fresh) }
+        announceLink(fresh.id, fresh.name, incoming = false)
+    }
+
+    /** The other phone just scanned our QR code; tell the user. */
+    fun onPeerLinked(peerId: String, peerName: String) {
+        announceLink(peerId, peerName, incoming = true)
+    }
+
+    fun announceLink(peerId: String, peerName: String, incoming: Boolean) {
+        _lastLink.value = LinkEvent(
+            id = System.nanoTime(),
+            peerId = peerId,
+            peerName = peerName,
+            incoming = incoming
+        )
+        _connectedPeers.value = _connectedPeers.value + (peerId to System.currentTimeMillis())
+    }
+
+    fun focusTransfers(tab: Int) {
+        _transfersFocus.value = tab
+    }
+
+    fun consumeTransfersFocus() {
+        _transfersFocus.value = -1
     }
 
     /** A live peer if it is online, otherwise the last known address of it. */

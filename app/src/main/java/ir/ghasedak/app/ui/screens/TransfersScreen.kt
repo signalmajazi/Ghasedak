@@ -33,6 +33,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -41,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -64,9 +66,25 @@ fun TransfersScreen(core: Core) {
     val transfers by core.transfers.collectAsStateWithLifecycle()
     var tab by remember { mutableIntStateOf(0) }
 
+    // When a file starts arriving the app jumps to the incoming tab.
+    val focus by core.transfersFocus.collectAsStateWithLifecycle()
+    LaunchedEffect(focus) {
+        if (focus >= 0) {
+            tab = focus.coerceIn(0, 2)
+            core.consumeTransfersFocus()
+        }
+    }
+
     val active = transfers.filter { !it.isFinished }
+    val incoming = transfers
+        .filter { it.direction == Direction.IN }
+        .sortedBy { if (it.isFinished) 1 else 0 }
     val history = transfers.filter { it.isFinished }
-    val list = if (tab == 0) active else history
+    val list = when (tab) {
+        0 -> active
+        1 -> incoming
+        else -> history
+    }
 
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -95,7 +113,8 @@ fun TransfersScreen(core: Core) {
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             TabButton("در حال انجام", active.size, tab == 0, Modifier.weight(1f)) { tab = 0 }
-            TabButton("تاریخچه", history.size, tab == 1, Modifier.weight(1f)) { tab = 1 }
+            TabButton("دریافتی‌ها", incoming.size, tab == 1, Modifier.weight(1f)) { tab = 1 }
+            TabButton("تاریخچه", history.size, tab == 2, Modifier.weight(1f)) { tab = 2 }
         }
 
         Spacer(Modifier.height(12.dp))
@@ -103,10 +122,21 @@ fun TransfersScreen(core: Core) {
         if (list.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                 EmptyState(
-                    icon = if (tab == 0) Icons.Rounded.Upload else Icons.Rounded.History,
-                    title = if (tab == 0) "انتقال فعالی نیست" else "تاریخچه خالی است",
-                    subtitle = if (tab == 0) "فایلی بفرست تا اینجا زنده ببینی."
-                    else "هر ارسال و دریافتی اینجا ثبت می‌شود."
+                    icon = when (tab) {
+                        0 -> Icons.Rounded.Upload
+                        1 -> Icons.Rounded.Download
+                        else -> Icons.Rounded.History
+                    },
+                    title = when (tab) {
+                        0 -> "انتقال فعالی نیست"
+                        1 -> "هنوز دریافتی‌ای نیست"
+                        else -> "تاریخچه خالی است"
+                    },
+                    subtitle = when (tab) {
+                        0 -> "فایلی بفرست تا اینجا زنده ببینی."
+                        1 -> "فایلی که برایت می‌فرستند همین‌جا زنده نشان داده می‌شود."
+                        else -> "هر ارسال و دریافتی اینجا ثبت می‌شود."
+                    }
                 )
             }
         } else {
@@ -136,8 +166,11 @@ private fun TabButton(label: String, count: Int, selected: Boolean, modifier: Mo
     ) {
         Text(
             if (count > 0) Fmt.fa("$label · $count") else label,
-            style = MaterialTheme.typography.labelLarge,
-            color = if (selected) c.text else c.muted
+            style = MaterialTheme.typography.labelMedium,
+            color = if (selected) c.text else c.muted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
         )
     }
 }

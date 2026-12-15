@@ -269,6 +269,11 @@ class TransferServer(private val core: Core) {
                 core.trustPeer(peer.id, peer.name, hello.publicKey)
                 core.rotatePairingCode()
             }
+            if (hello.pair) {
+                // The other phone just scanned this phone's QR code: say
+                // "connected" on this side too.
+                core.onPeerLinked(peer.id, peer.name)
+            }
 
             receiveLoop(wire, peer)
         } catch (_: SocketTimeoutException) {
