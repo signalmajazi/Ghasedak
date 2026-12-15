@@ -14,6 +14,7 @@ import ir.ghasedak.app.net.DiscoveryPacket
 import ir.ghasedak.app.net.Net
 import ir.ghasedak.app.net.TransferServer
 import ir.ghasedak.app.net.WifiDirect
+import ir.ghasedak.app.security.AppLock
 import ir.ghasedak.app.transfer.TransferEngine
 import ir.ghasedak.app.util.Notify
 import kotlinx.coroutines.CompletableDeferred
@@ -91,6 +92,9 @@ class Core(val context: Context) {
         encodeDefaults = true
         explicitNulls = false
     }
+
+    /** App lock: PIN hash and fingerprint preference (stored outside the state file). */
+    val lock = AppLock(context)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateFile = File(context.filesDir, "ghasedak-state.json")

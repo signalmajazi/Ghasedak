@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -53,6 +52,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
@@ -64,6 +64,7 @@ import ir.ghasedak.app.core.Fmt
 import ir.ghasedak.app.data.Core
 import ir.ghasedak.app.ui.screens.GroupsScreen
 import ir.ghasedak.app.ui.screens.HomeScreen
+import ir.ghasedak.app.ui.screens.LockGate
 import ir.ghasedak.app.ui.screens.QrScreen
 import ir.ghasedak.app.ui.screens.ScanScreen
 import ir.ghasedak.app.ui.screens.SendScreen
@@ -76,7 +77,7 @@ import ir.ghasedak.app.ui.theme.appBackgroundBrush
 import ir.ghasedak.app.util.ApkInstaller
 import java.io.File
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -85,7 +86,9 @@ class MainActivity : ComponentActivity() {
             val state by core.state.collectAsStateWithLifecycle()
             GhasedakTheme(mode = state.settings.themeMode) {
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                    AppRoot(core)
+                    LockGate(core) {
+                        AppRoot(core)
+                    }
                 }
             }
         }

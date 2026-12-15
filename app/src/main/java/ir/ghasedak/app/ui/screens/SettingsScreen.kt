@@ -38,6 +38,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -51,10 +52,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ir.ghasedak.app.BuildConfig
 import ir.ghasedak.app.core.Fmt
 import ir.ghasedak.app.data.Core
+import ir.ghasedak.app.security.BiometricAuth
 import ir.ghasedak.app.ui.components.DividerLine
 import ir.ghasedak.app.ui.components.GCard
 import ir.ghasedak.app.ui.components.RowLabel
@@ -68,6 +72,16 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
     val settings = state.settings
     var nameDialog by remember { mutableStateOf(false) }
     var wifiDialog by remember { mutableStateOf(false) }
+
+    val lockState by core.lock.state.collectAsStateWithLifecycle()
+    var biometricReady by remember { mutableStateOf(BiometricAuth.canUse(core.context)) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        biometricReady = BiometricAuth.canUse(core.context)
+    }
+    var setupPin by remember { mutableStateOf(false) }
+    var disableLock by remember { mutableStateOf(false) }
+    var changePinStep by remember { mutableStateOf(0) } // 0 off, 1 verify current, 2 set new
+    var timeoutDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         Modifier.fillMaxSize().padding(horizontal = 18.dp),
@@ -114,6 +128,53 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
                         )
                     }
                 )
+            }
+            Spacer(Modifier.height(14.dp))
+        }
+
+        item {
+            GCard {
+                SectionHeader(title = "قفل برنامه", icon = Icons.Rounded.Lock)
+                SettingRow(
+                    title = "قفل با رمز و اثر انگشت",
+                    subtitle = if (lockState.enabled) "هر بار ورود، رمز ۴ رقمی یا اثر انگشت می‌خواهد"
+                    else "از فایل‌ها و تاریخچهٔ برنامه محافظت کن",
+                    trailing = {
+                        Switch(
+                            checked = lockState.enabled,
+                            onCheckedChange = { on ->
+                                if (on) setupPin = true else disableLock = true
+                            }
+                        )
+                    }
+                )
+                if (lockState.enabled) {
+                    DividerLine()
+                    SettingRow(
+                        title = "ورود با اثر انگشت",
+                        subtitle = if (biometricReady) "علاوه بر رمز، با اثر انگشت هم باز می‌شود"
+                        else "اثر انگشتی روی این گوشی ثبت نشده",
+                        trailing = {
+                            Switch(
+                                checked = lockState.biometricEnabled && biometricReady,
+                                enabled = biometricReady,
+                                onCheckedChange = { on -> core.lock.setBiometricEnabled(on) }
+                            )
+                        }
+                    )
+                    DividerLine()
+                    SettingRow(
+                        title = "تغییر رمز",
+                        subtitle = "رمز ۴ رقمی جدید بگذار",
+                        onClick = { changePinStep = 1 }
+                    )
+                    DividerLine()
+                    SettingRow(
+                        title = "قفل دوباره بعد از",
+                        subtitle = timeoutLabel(lockState.timeoutSeconds),
+                        onClick = { timeoutDialog = true }
+                    )
+                }
             }
             Spacer(Modifier.height(14.dp))
         }
@@ -345,6 +406,100 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
     if (wifiDialog) {
         WifiDirectDialog(core = core, onDismiss = { wifiDialog = false })
     }
+
+    if (setupPin) {
+        PinSetupDialog(
+            title = "قفل برنامه",
+            subtitle = "یک رمز ۴ رقمی انتخاب کن",
+            lock = core.lock,
+            onDismiss = { setupPin = false },
+            onCreated = {
+                setupPin = false
+                core.lock.setBiometricEnabled(biometricReady)
+            }
+        )
+    }
+
+    if (disableLock) {
+        PinPromptDialog(
+            title = "خاموش کردن قفل",
+            subtitle = "برای خاموش کردن قفل، رمز فعلی را وارد کن",
+            lock = core.lock,
+            allowBiometric = biometricReady && lockState.biometricEnabled,
+            onDismiss = { disableLock = false },
+            onVerified = {
+                core.lock.disable()
+                disableLock = false
+            }
+        )
+    }
+
+    if (changePinStep == 1) {
+        PinPromptDialog(
+            title = "تغییر رمز",
+            subtitle = "اول رمز فعلی را وارد کن",
+            lock = core.lock,
+            allowBiometric = biometricReady && lockState.biometricEnabled,
+            onDismiss = { changePinStep = 0 },
+            onVerified = { changePinStep = 2 }
+        )
+    }
+
+    if (changePinStep == 2) {
+        PinSetupDialog(
+            title = "رمز جدید",
+            subtitle = "رمز ۴ رقمی جدید را وارد کن",
+            lock = core.lock,
+            onDismiss = { changePinStep = 0 },
+            onCreated = { changePinStep = 0 }
+        )
+    }
+
+    if (timeoutDialog) {
+        val options = listOf(
+            0 to "بلافاصله وقتی از برنامه بیرون رفتی",
+            60 to "یک دقیقه بعد از بیرون رفتن",
+            300 to "پنج دقیقه بعد از بیرون رفتن"
+        )
+        AlertDialog(
+            onDismissRequest = { timeoutDialog = false },
+            title = { Text("قفل دوباره بعد از") },
+            text = {
+                Column {
+                    options.forEach { (seconds, label) ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    core.lock.setTimeoutSeconds(seconds)
+                                    timeoutDialog = false
+                                }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = lockState.timeoutSeconds == seconds,
+                                onClick = {
+                                    core.lock.setTimeoutSeconds(seconds)
+                                    timeoutDialog = false
+                                }
+                            )
+                            Text(label, style = MaterialTheme.typography.bodyMedium, color = c.text)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { timeoutDialog = false }) { Text("بستن") } }
+        )
+    }
+}
+
+private fun timeoutLabel(seconds: Int): String = when (seconds) {
+    0 -> "بلافاصله"
+    60 -> "بعد از ۱ دقیقه"
+    300 -> "بعد از ۵ دقیقه"
+    else -> Fmt.fa("$seconds ثانیه")
 }
 
 @Composable
