@@ -1,6 +1,8 @@
 package ir.ghasedak.app.net
 
 import ir.ghasedak.app.BuildConfig
+import ir.ghasedak.app.core.AcceptedFile
+import ir.ghasedak.app.core.ChunkHeader
 import ir.ghasedak.app.core.Crypto
 import ir.ghasedak.app.core.CryptoBox
 import ir.ghasedak.app.core.FileAck
@@ -11,9 +13,6 @@ import ir.ghasedak.app.core.HelloAck
 import ir.ghasedak.app.core.Msg
 import ir.ghasedak.app.core.Offer
 import ir.ghasedak.app.core.OfferReply
-import ir.ghasedak.app.core.AcceptedFile
-import ir.ghasedak.app.core.ChunkHeader
-import ir.ghasedak.app.core.ProgressMsg
 import ir.ghasedak.app.core.TextMsg
 import ir.ghasedak.app.core.Wire
 import ir.ghasedak.app.data.Core
@@ -23,6 +22,8 @@ import ir.ghasedak.app.data.PeerDevice
 import ir.ghasedak.app.data.TransferItem
 import ir.ghasedak.app.data.TransferStatus
 import ir.ghasedak.app.transfer.Delta
+import ir.ghasedak.app.transfer.TransferService
+import ir.ghasedak.app.util.PublicStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,18 +31,37 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
+
+private const val PATCH_ID = "__patch__"
+private const val MAX_CONNECTIONS = 6
+private const val MAX_FAILURES = 5
+private const val BLOCK_MILLIS = 5 * 60 * 1000L
+private const val HANDSHAKE_TIMEOUT_MS = 20_000
+private const val IDLE_TIMEOUT_MS = 120_000
+private const val MAX_HELLO_BYTES = 64 * 1024
+private const val MAX_TEXT_LENGTH = 20_000
+private const val MAX_FILES_PER_OFFER = 2_000
+private const val MAX_OBJECT = 64L * 1024 * 1024 * 1024
+private const val PROGRESS_INTERVAL_MS = 180L
 
 /**
  * Accepts incoming links on the local network.
  *
  * Flow: plaintext HELLO (device id + pairing token or trust) -> HELLO_ACK ->
  * ECDH key exchange -> every following frame is AES-GCM sealed.
+ *
+ * Hardening: a trusted id is only accepted together with the public key that
+ * was trusted in the first place, pairing attempts are rate limited per
+ * address, and the number of simultaneous handshakes is capped.
  */
 class TransferServer(private val core: Core) {
 
@@ -49,11 +69,16 @@ class TransferServer(private val core: Core) {
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     private val active = ConcurrentHashMap<String, Wire>()
+    private val slots = Semaphore(MAX_CONNECTIONS)
+
+    private class Failures(var count: Int = 0, var blockedUntil: Long = 0L)
+
+    private val failures = ConcurrentHashMap<String, Failures>()
 
     fun start() {
         var socket: ServerSocket? = null
         for (p in 8787..8807) {
-            socket = runCatching { ServerSocket(p) }.getOrNull()
+            socket = runCatching { ServerSocket(p).apply { reuseAddress = true } }.getOrNull()
             if (socket != null) {
                 core.port = p
                 break
@@ -63,7 +88,17 @@ class TransferServer(private val core: Core) {
         acceptJob = scope.launch {
             while (isActive) {
                 val client = runCatching { serverSocket?.accept() }.getOrNull() ?: break
-                launch { runCatching { handle(client) } }
+                if (!slots.tryAcquire()) {
+                    runCatching { client.close() }
+                    continue
+                }
+                launch {
+                    try {
+                        runCatching { handle(client) }
+                    } finally {
+                        slots.release()
+                    }
+                }
             }
         }
     }
@@ -77,29 +112,65 @@ class TransferServer(private val core: Core) {
         active.clear()
     }
 
+    private fun addressOf(socket: Socket): String =
+        socket.inetAddress?.hostAddress ?: "unknown"
+
+    private fun isBlockedAddress(address: String): Boolean {
+        val entry = failures[address] ?: return false
+        if (entry.blockedUntil == 0L) return false
+        if (System.currentTimeMillis() < entry.blockedUntil) return true
+        failures.remove(address)
+        return false
+    }
+
+    private fun noteFailure(address: String) {
+        val entry = failures.getOrPut(address) { Failures() }
+        synchronized(entry) {
+            entry.count++
+            if (entry.count >= MAX_FAILURES) {
+                entry.blockedUntil = System.currentTimeMillis() + BLOCK_MILLIS
+                entry.count = 0
+            }
+        }
+    }
+
+    private fun clearFailures(address: String) {
+        failures.remove(address)
+    }
+
     private suspend fun handle(socket: Socket) {
         var wire: Wire? = null
         var peerId: String? = null
+        val address = addressOf(socket)
         try {
-            socket.soTimeout = 30_000
+            if (isBlockedAddress(address)) return
+            socket.soTimeout = HANDSHAKE_TIMEOUT_MS
             socket.tcpNoDelay = true
             socket.receiveBufferSize = 1024 * 1024
+            socket.sendBufferSize = 1024 * 1024
             wire = Wire(socket.getInputStream(), socket.getOutputStream())
 
             val raw = wire.readRaw() ?: return
+            if (raw.size > MAX_HELLO_BYTES) return
             val hello = runCatching {
                 core.json.decodeFromString(Hello.serializer(), String(raw, Charsets.UTF_8))
             }.getOrNull() ?: return
+            if (hello.id.isBlank() || hello.publicKey.isBlank()) return
 
             if (core.isBlocked(hello.id)) {
                 replyHello(wire, HelloAck(ok = false, reason = "blocked"))
                 return
             }
-            val trusted = core.isTrusted(hello.id)
-            if (!trusted && !core.tokenMatches(hello.token)) {
-                replyHello(wire, HelloAck(ok = false, reason = "pairing"))
-                return
+
+            val trusted = core.isTrusted(hello.id, hello.publicKey)
+            if (!trusted) {
+                if (!core.tokenMatches(hello.token)) {
+                    noteFailure(address)
+                    replyHello(wire, HelloAck(ok = false, reason = "pairing"))
+                    return
+                }
             }
+            clearFailures(address)
 
             replyHello(
                 wire,
@@ -118,13 +189,13 @@ class TransferServer(private val core: Core) {
             ).toByteArray(Charsets.UTF_8)
             val key = Crypto.deriveKey(core.keyPair.private, peerPublic, salt)
             wire.setBox(CryptoBox(key))
-            socket.soTimeout = 0
+            socket.soTimeout = IDLE_TIMEOUT_MS
 
             peerId = hello.id
             val peer = PeerDevice(
                 id = hello.id,
                 name = hello.name,
-                ip = socket.inetAddress?.hostAddress ?: "",
+                ip = address,
                 port = socket.port,
                 versionCode = hello.versionCode,
                 lastSeen = System.currentTimeMillis(),
@@ -133,14 +204,17 @@ class TransferServer(private val core: Core) {
             )
             core.peers.value = core.peers.value + (peer.id to peer)
             core.sessionOpened(peer.id)
+            TransferService.acquire(core.context)
             active[peer.id] = wire
 
             if (!trusted) {
-                // The pairing token proves the user saw the QR; remember the peer.
+                // The pairing token proves the user saw the QR; remember the key.
                 core.trustPeer(peer.id, peer.name, hello.publicKey)
+                core.rotatePairingCode()
             }
 
             receiveLoop(wire, peer)
+        } catch (_: SocketTimeoutException) {
         } catch (_: Exception) {
         } finally {
             runCatching { wire?.close() }
@@ -148,6 +222,7 @@ class TransferServer(private val core: Core) {
             peerId?.let {
                 active.remove(it)
                 core.sessionClosed(it)
+                TransferService.release(core.context)
             }
         }
     }
@@ -158,55 +233,68 @@ class TransferServer(private val core: Core) {
 
     private suspend fun receiveLoop(wire: Wire, peer: PeerDevice) {
         var context: RxContext? = null
-        while (true) {
-            val frame = runCatching { wire.receive() }.getOrNull() ?: break
-            when (frame.type) {
-                Msg.PING -> wire.send(Msg.PONG, "{}")
+        try {
+            while (true) {
+                val frame = runCatching { wire.receive() }.getOrNull() ?: break
+                when (frame.type) {
+                    Msg.PING -> wire.send(Msg.PONG, "{}")
 
-                Msg.BYE -> break
+                    Msg.BYE -> break
 
-                Msg.TEXT -> {
-                    val msg = runCatching {
-                        core.json.decodeFromString(TextMsg.serializer(), frame.header)
-                    }.getOrNull() ?: continue
-                    core.addInbox(peer.id, peer.name, msg.text)
-                    wire.send(Msg.FILE_ACK, core.json.encodeToString(FileAck.serializer(), FileAck("text", true)))
-                }
-
-                Msg.OFFER -> {
-                    val offer = runCatching {
-                        core.json.decodeFromString(Offer.serializer(), frame.header)
-                    }.getOrNull() ?: continue
-                    context = beginOffer(wire, peer, offer)
-                }
-
-                Msg.CHUNK -> {
-                    val ctx = context ?: continue
-                    val header = runCatching {
-                        core.json.decodeFromString(ChunkHeader.serializer(), frame.header)
-                    }.getOrNull() ?: continue
-                    ctx.write(header, frame.data)
-                }
-
-                Msg.FILE_END -> {
-                    val ctx = context ?: continue
-                    val end = runCatching {
-                        core.json.decodeFromString(FileEnd.serializer(), frame.header)
-                    }.getOrNull() ?: continue
-                    val result = ctx.finish(end)
-                    wire.send(
-                        Msg.FILE_ACK,
-                        core.json.encodeToString(
-                            FileAck.serializer(),
-                            FileAck(end.fileId, result.isSuccess, result.exceptionOrNull()?.message)
+                    Msg.TEXT -> {
+                        val msg = runCatching {
+                            core.json.decodeFromString(TextMsg.serializer(), frame.header)
+                        }.getOrNull() ?: continue
+                        core.addInbox(peer.id, peer.name, msg.text.take(MAX_TEXT_LENGTH))
+                        wire.send(
+                            Msg.FILE_ACK,
+                            core.json.encodeToString(FileAck.serializer(), FileAck("text", true))
                         )
-                    )
+                    }
+
+                    Msg.OFFER -> {
+                        val offer = runCatching {
+                            core.json.decodeFromString(Offer.serializer(), frame.header)
+                        }.getOrNull() ?: continue
+                        // A new offer replaces the previous one; never leak its files.
+                        context?.close()
+                        context = beginOffer(wire, peer, offer)
+                    }
+
+                    Msg.CHUNK -> {
+                        val ctx = context ?: continue
+                        val header = runCatching {
+                            core.json.decodeFromString(ChunkHeader.serializer(), frame.header)
+                        }.getOrNull() ?: continue
+                        ctx.write(header, frame.buffer, frame.offset, frame.length)
+                    }
+
+                    Msg.FILE_END -> {
+                        val ctx = context ?: continue
+                        val end = runCatching {
+                            core.json.decodeFromString(FileEnd.serializer(), frame.header)
+                        }.getOrNull() ?: continue
+                        val result = ctx.finish(end)
+                        wire.send(
+                            Msg.FILE_ACK,
+                            core.json.encodeToString(
+                                FileAck.serializer(),
+                                FileAck(end.fileId, result.isSuccess, result.exceptionOrNull()?.message)
+                            )
+                        )
+                    }
                 }
             }
+        } finally {
+            context?.close()
         }
     }
 
     private suspend fun beginOffer(wire: Wire, peer: PeerDevice, offer: Offer): RxContext? {
+        if (offer.files.isEmpty() && offer.update == null) return null
+        if (offer.files.size > MAX_FILES_PER_OFFER) return null
+        if (offer.files.any { it.size < 0 }) return null
+
         val total = offer.files.sumOf { it.size }
         val request = IncomingRequest(
             id = UUID.randomUUID().toString().take(8),
@@ -221,10 +309,7 @@ class TransferServer(private val core: Core) {
         if (!core.askPermission(request)) {
             wire.send(
                 Msg.OFFER_REPLY,
-                core.json.encodeToString(
-                    OfferReply.serializer(),
-                    OfferReply(reason = "declined")
-                )
+                core.json.encodeToString(OfferReply.serializer(), OfferReply(reason = "declined"))
             )
             return null
         }
@@ -235,7 +320,7 @@ class TransferServer(private val core: Core) {
             val existing = core.channel(update.channelId)?.latest
             val oldFile = existing?.let { File(it.path) }
             if (existing != null && oldFile != null && oldFile.exists() &&
-                existing.versionCode < update.versionCode
+                existing.versionCode < update.versionCode && update.sha256.isNotBlank()
             ) {
                 val hashes = Delta.blockHashes(oldFile)
                 wire.send(
@@ -245,7 +330,7 @@ class TransferServer(private val core: Core) {
                         OfferReply(mode = "delta", oldHashes = hashes)
                     )
                 )
-                val ctx = RxContext(core, offer, peer, "delta", oldFile.absolutePath)
+                val ctx = RxContext(offer, peer, "delta", oldFile.absolutePath)
                 ctx.prepare(listOf(AcceptedFile("__patch__", 0L)))
                 return ctx
             }
@@ -253,7 +338,7 @@ class TransferServer(private val core: Core) {
 
         val accepted = offer.files.map { meta ->
             val part = partFile(meta)
-            AcceptedFile(meta.fileId, if (part.exists()) part.length() else 0L)
+            AcceptedFile(meta.fileId, if (part.exists()) part.length().coerceAtMost(meta.size) else 0L)
         }
         wire.send(
             Msg.OFFER_REPLY,
@@ -262,16 +347,18 @@ class TransferServer(private val core: Core) {
                 OfferReply(accepted = accepted, mode = "full")
             )
         )
-        return RxContext(core, offer, peer, "full", null).also { it.prepare(accepted) }
+        return RxContext(offer, peer, "full", null).also { it.prepare(accepted) }
     }
 
-    private fun partFile(meta: FileMeta): File = File(core.stagingDir(), "${meta.fileId}.part")
+    private fun partFile(meta: FileMeta): File =
+        File(core.stagingDir(), "${core.safeId(meta.fileId)}.part")
+
+    private class Stored(val location: String, val file: File?, val size: Long)
 
     /**
      * One in-flight incoming transfer.
      */
     private inner class RxContext(
-        private val core: Core,
         private val offer: Offer,
         private val peer: PeerDevice,
         private val mode: String,
@@ -279,20 +366,23 @@ class TransferServer(private val core: Core) {
     ) {
         private val receivers = HashMap<String, Receiver>()
         private val itemIds = HashMap<String, String>()
+        private val lastEmit = HashMap<String, Long>()
+        private val lastBytes = HashMap<String, Long>()
         private var lastProgressAt = 0L
-        private var lastBytes = 0L
 
         fun prepare(accepted: List<AcceptedFile>) {
             accepted.forEach { acc ->
-                val meta = offer.files.firstOrNull { it.fileId == acc.fileId }
-                    ?: offer.files.firstOrNull()
-                    ?: return@forEach
-                val part = if (acc.fileId == "__patch__") {
-                    File(core.stagingDir(), "patch-${offer.transferId}.bin")
+                val isPatch = acc.fileId == PATCH_ID
+                val meta = if (isPatch) offer.files.firstOrNull()
+                else offer.files.firstOrNull { it.fileId == acc.fileId }
+                if (meta == null) return@forEach
+                val part = if (isPatch) {
+                    File(core.stagingDir(), "patch-${core.safeId(offer.transferId)}.bin")
                 } else {
                     partFile(meta)
                 }
-                val receiver = Receiver(part, acc.fromOffset, meta)
+                val receiver = runCatching { Receiver(part, acc.fromOffset, meta) }.getOrNull()
+                    ?: return@forEach
                 receivers[acc.fileId] = receiver
                 val itemId = UUID.randomUUID().toString().take(10)
                 itemIds[acc.fileId] = itemId
@@ -317,61 +407,75 @@ class TransferServer(private val core: Core) {
             }
         }
 
-        fun write(header: ChunkHeader, data: ByteArray) {
+        fun write(header: ChunkHeader, data: ByteArray, offset: Int, length: Int) {
             if (mode == "delta") {
-                val patchReceiver = receivers.getOrPut("__patch__") {
-                    Receiver(File(core.stagingDir(), "patch-${offer.transferId}.bin"), 0L, null)
+                val receiver = receivers[PATCH_ID] ?: return
+                if (receiver.write(header.offset, data, offset, length)) {
+                    emitProgress(PATCH_ID, receiver.written)
                 }
-                patchReceiver.write(header.offset, data)
-                emitProgress("__patch__", patchReceiver.written)
                 return
             }
             val receiver = receivers[header.fileId] ?: return
-            receiver.write(header.offset, data)
-            emitProgress(header.fileId, receiver.written)
+            if (receiver.write(header.offset, data, offset, length)) {
+                emitProgress(header.fileId, receiver.written)
+            }
         }
 
         private fun emitProgress(fileId: String, written: Long) {
             val itemId = itemIds[fileId] ?: return
             val now = System.currentTimeMillis()
+            val previous = lastEmit[fileId] ?: 0L
+            // The UI only needs a few updates per second; a chunk per update
+            // would rebuild the whole list dozens of times a second.
+            if (now - previous < PROGRESS_INTERVAL_MS) return
+            lastEmit[fileId] = now
             val item = core.transferById(itemId) ?: return
-            val speed = if (now - lastProgressAt in 1..2000) {
-                ((written - lastBytes) * 1000) / (now - lastProgressAt)
+            val since = now - lastProgressAt
+            val speed = if (since in 1..2000) {
+                ((written - (lastBytes[fileId] ?: written)) * 1000) / since
             } else item.speed
-            if (now - lastProgressAt > 500) {
-                lastProgressAt = now
-                lastBytes = written
-            }
-            core.upsertTransfer(item.copy(bytesDone = written, speed = speed, status = TransferStatus.ACTIVE))
+            lastBytes[fileId] = written
+            if (since > 500) lastProgressAt = now
+            core.upsertTransfer(
+                item.copy(
+                    bytesDone = written,
+                    speed = speed.coerceAtLeast(0),
+                    status = TransferStatus.ACTIVE
+                )
+            )
         }
 
         fun finish(end: FileEnd): Result<File> {
-            if (mode == "delta") return finishDelta(end)
-            val receiver = receivers[end.fileId] ?: return Result.failure(IllegalStateException("unknown file"))
+            if (mode == "delta") return finishDelta()
+            val receiver = receivers[end.fileId]
+                ?: return Result.failure(IllegalStateException("unknown file"))
             val meta = receiver.meta ?: return Result.failure(IllegalStateException("missing meta"))
-            val digest = receiver.sha()
-            val expected = meta.sha256
-            if (expected != null && !expected.equals(digest, ignoreCase = true)) {
-                val itemId = itemIds[end.fileId]
-                if (itemId != null) {
-                    core.transferById(itemId)?.let {
-                        core.upsertTransfer(
-                            it.copy(status = TransferStatus.FAILED, error = "checksum"),
-                            persist = true
-                        )
-                    }
-                }
+            val digest = runCatching { receiver.digest() }.getOrNull()
+            receiver.close()
+            receivers.remove(end.fileId)
+
+            val expected = end.sha256 ?: meta.sha256
+            if (expected != null && !Crypto.constantTimeEquals(expected, digest)) {
+                failItem(end.fileId, "checksum")
                 return Result.failure(IllegalStateException("checksum mismatch"))
             }
-            val finalFile = moveToIncoming(receiver.part, meta.name, meta.relativePath)
+            val isUpdate = offer.update != null
+            val stored = runCatching {
+                store(receiver.part, meta.name, meta.relativePath, keepPrivate = isUpdate)
+            }.getOrNull() ?: run {
+                failItem(end.fileId, "storage")
+                return Result.failure(IOException("cannot save file"))
+            }
+
             val itemId = itemIds[end.fileId]
             if (itemId != null) {
                 core.transferById(itemId)?.let {
                     core.upsertTransfer(
                         it.copy(
                             status = TransferStatus.DONE,
-                            bytesDone = finalFile.length(),
-                            localPath = finalFile.absolutePath,
+                            bytesDone = stored.size,
+                            size = stored.size,
+                            localPath = stored.location,
                             sha256 = digest,
                             finishedAt = System.currentTimeMillis(),
                             speed = 0
@@ -381,33 +485,50 @@ class TransferServer(private val core: Core) {
                 }
             }
             offer.update?.let { update ->
-                core.recordIncomingVersion(update.copy(sha256 = digest), finalFile)
-                if (update.isAppUpdate) core.offerInstall(finalFile.absolutePath, update.versionCode)
+                stored.file?.let { file ->
+                    core.recordIncomingVersion(update.copy(sha256 = digest ?: update.sha256), file)
+                }
+                if (update.isAppUpdate && stored.file != null) {
+                    core.offerInstall(stored.file.absolutePath, update.versionCode)
+                }
             }
-            return Result.success(finalFile)
+            return Result.success(stored.file ?: receiver.part)
         }
 
-        private fun finishDelta(end: FileEnd): Result<File> {
-            val patch = receivers["__patch__"]?.part ?: return Result.failure(IllegalStateException("no patch"))
+        private fun finishDelta(): Result<File> {
+            val receiver = receivers[PATCH_ID]
+                ?: return Result.failure(IllegalStateException("no patch"))
+            receiver.close()
+            val patch = receiver.part
             val update = offer.update ?: return Result.failure(IllegalStateException("no update"))
-            val oldFile = oldPath?.let { File(it) } ?: return Result.failure(IllegalStateException("no base"))
-            val out = File(core.stagingDir(), "delta-${offer.transferId}.out")
+            val oldFile = oldPath?.let { File(it) }
+                ?: return Result.failure(IllegalStateException("no base"))
+            val out = File(core.stagingDir(), "delta-${core.safeId(offer.transferId)}.out")
             val applied = runCatching { Delta.applyPatch(oldFile, patch, out) }.getOrDefault(false)
-            if (!applied) return Result.failure(IllegalStateException("patch failed"))
+            runCatching { patch.delete() }
+            if (!applied) {
+                runCatching { out.delete() }
+                return Result.failure(IllegalStateException("patch failed"))
+            }
             val digest = Crypto.sha256File(out)
-            if (update.sha256.isNotBlank() && !digest.equals(update.sha256, ignoreCase = true)) {
+            if (update.sha256.isNotBlank() && !Crypto.constantTimeEquals(update.sha256, digest)) {
+                runCatching { out.delete() }
                 return Result.failure(IllegalStateException("checksum mismatch"))
             }
-            val finalFile = moveToIncoming(out, offer.files.firstOrNull()?.name ?: "update.bin", null)
+            val name = offer.files.firstOrNull()?.name ?: "update.bin"
+            val stored = runCatching {
+                store(out, name, null, keepPrivate = true)
+            }.getOrNull() ?: return Result.failure(IOException("cannot save file"))
+
             val itemId = itemIds.values.firstOrNull()
             if (itemId != null) {
                 core.transferById(itemId)?.let {
                     core.upsertTransfer(
                         it.copy(
                             status = TransferStatus.DONE,
-                            bytesDone = finalFile.length(),
-                            size = finalFile.length(),
-                            localPath = finalFile.absolutePath,
+                            bytesDone = stored.size,
+                            size = stored.size,
+                            localPath = stored.location,
                             sha256 = digest,
                             finishedAt = System.currentTimeMillis(),
                             speed = 0
@@ -416,27 +537,81 @@ class TransferServer(private val core: Core) {
                     )
                 }
             }
-            core.recordIncomingVersion(update.copy(sha256 = digest), finalFile)
-            if (update.isAppUpdate) core.offerInstall(finalFile.absolutePath, update.versionCode)
-            runCatching { patch.delete() }
-            return Result.success(finalFile)
+            stored.file?.let { file ->
+                core.recordIncomingVersion(update.copy(sha256 = digest), file)
+                if (update.isAppUpdate) core.offerInstall(file.absolutePath, update.versionCode)
+            }
+            return Result.success(stored.file ?: out)
         }
 
-        private fun moveToIncoming(part: File, name: String, relativePath: String?): File {
-            val base = core.incomingDir()
-            val dir = if (!relativePath.isNullOrBlank()) {
-                val segments = relativePath.split('/', '\\')
-                    .filter { it.isNotBlank() && it != "." && it != ".." }
-                    .dropLast(1)
-                    .map { core.sanitize(it) }
-                if (segments.isEmpty()) base else File(base, segments.joinToString("/")).apply { mkdirs() }
-            } else base
-            val target = core.uniqueTarget(dir, core.sanitize(name))
-            runCatching { part.renameTo(target) }.onFailure {
-                part.copyTo(target, overwrite = true)
-                part.delete()
+        private fun failItem(fileId: String, reason: String) {
+            val itemId = itemIds[fileId] ?: return
+            core.transferById(itemId)?.let {
+                core.upsertTransfer(
+                    it.copy(status = TransferStatus.FAILED, error = reason, speed = 0),
+                    persist = true
+                )
             }
-            return target
+        }
+
+        /**
+         * Moves a finished part file where the user can actually find it.
+         * Channel files stay private because the next delta needs them, but a
+         * readable copy still lands in Downloads.
+         */
+        private fun store(part: File, name: String, relativePath: String?, keepPrivate: Boolean): Stored {
+            val size = part.length()
+            val safeName = core.sanitize(name)
+            val subDir = relativePath?.split('/', '\\')
+                ?.filter { it.isNotBlank() && it != "." && it != ".." }
+                ?.dropLast(1)
+                ?.joinToString("/") { core.sanitize(it) }
+                ?.takeIf { it.isNotBlank() }
+
+            if (keepPrivate) {
+                val dir = privateDir(subDir)
+                val target = core.uniqueTarget(dir, safeName)
+                move(part, target)
+                runCatching {
+                    PublicStore.save(core.context, target, target.name, mimeOf(safeName), subDir)
+                }
+                return Stored(target.absolutePath, target, target.length())
+            }
+
+            if (core.settings.saveToMediaStore) {
+                val location = PublicStore.save(core.context, part, safeName, mimeOf(safeName), subDir)
+                if (location != null) {
+                    runCatching { part.delete() }
+                    return Stored(location, null, size)
+                }
+            }
+            val dir = privateDir(subDir)
+            val target = core.uniqueTarget(dir, safeName)
+            move(part, target)
+            return Stored(target.absolutePath, target, target.length())
+        }
+
+        private fun privateDir(subDir: String?): File {
+            val base = core.incomingDir()
+            if (subDir.isNullOrBlank()) return base
+            return File(base, subDir).apply { mkdirs() }
+        }
+
+        private fun move(from: File, to: File) {
+            if (to.exists()) to.delete()
+            if (from.renameTo(to)) return
+            from.copyTo(to, overwrite = true)
+            from.delete()
+        }
+
+        private fun mimeOf(name: String): String =
+            android.webkit.MimeTypeMap.getSingleton()
+                .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+                ?: "application/octet-stream"
+
+        fun close() {
+            receivers.values.forEach { it.close() }
+            receivers.clear()
         }
     }
 
@@ -447,7 +622,7 @@ class TransferServer(private val core: Core) {
         val meta: FileMeta?
     ) {
         private val raf = RandomAccessFile(part, "rw")
-        private var md: MessageDigest = MessageDigest.getInstance("SHA-256")
+        private val md: MessageDigest = MessageDigest.getInstance("SHA-256")
         private var dirty = false
         var written: Long = 0L
             private set
@@ -471,22 +646,27 @@ class TransferServer(private val core: Core) {
             written = start
         }
 
-        fun write(offset: Long, data: ByteArray) {
-            if (offset != written) dirty = true
+        /** Returns true when the chunk continued the stream (not a retransmit). */
+        fun write(offset: Long, data: ByteArray, off: Int, len: Int): Boolean {
+            if (len <= 0) return false
+            if (offset < 0 || offset + len > MAX_OBJECT) return false
             raf.seek(offset)
-            raf.write(data)
-            if (offset == written) {
-                md.update(data)
-                written = offset + data.size
+            raf.write(data, off, len)
+            return if (offset == written) {
+                md.update(data, off, len)
+                written = offset + len
+                true
             } else {
-                written = maxOf(written, offset + data.size)
+                dirty = true
+                written = maxOf(written, offset + len)
+                false
             }
         }
 
-        fun sha(): String {
+        fun digest(): String {
             if (!dirty) {
                 val copy = md.clone() as MessageDigest
-                return copy.digest().joinToString("") { "%02x".format(it) }
+                return Crypto.hexOf(copy.digest())
             }
             val fresh = MessageDigest.getInstance("SHA-256")
             raf.seek(0)
@@ -496,11 +676,12 @@ class TransferServer(private val core: Core) {
                 if (n <= 0) break
                 fresh.update(buf, 0, n)
             }
-            return fresh.digest().joinToString("") { "%02x".format(it) }
+            return Crypto.hexOf(fresh.digest())
         }
 
         fun close() {
             runCatching { raf.close() }
         }
     }
+
 }

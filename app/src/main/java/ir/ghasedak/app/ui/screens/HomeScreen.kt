@@ -57,6 +57,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import ir.ghasedak.app.BuildConfig
 import ir.ghasedak.app.core.Fmt
 import ir.ghasedak.app.data.Core
 import ir.ghasedak.app.data.Direction
@@ -332,6 +333,8 @@ private fun ActionTile(
 @Composable
 private fun PeerRow(peer: PeerDevice, connected: Boolean, onClick: () -> Unit) {
     val c = LocalG.current
+    val newer = peer.versionCode > BuildConfig.VERSION_CODE
+    val older = peer.versionCode in 1 until BuildConfig.VERSION_CODE
     GCard(padding = 12.dp, onClick = onClick) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
@@ -359,10 +362,14 @@ private fun PeerRow(peer: PeerDevice, connected: Boolean, onClick: () -> Unit) {
                     color = c.muted
                 )
             }
-            SoftPill(
-                text = if (connected) "متصل" else "نزدیک",
-                color = if (connected) c.success else c.muted
-            )
+            when {
+                newer -> SoftPill(text = "نسخهٔ جدید", color = c.warn)
+                older -> SoftPill(text = "نسخهٔ قدیمی", color = c.muted)
+                else -> SoftPill(
+                    text = if (connected) "متصل" else "نزدیک",
+                    color = if (connected) c.success else c.muted
+                )
+            }
             Icon(Icons.Rounded.ChevronLeft, null, tint = c.muted, modifier = Modifier.size(18.dp))
         }
     }

@@ -27,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,6 +51,10 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
     val token by core.token.collectAsStateWithLifecycle()
     val code by core.pairingCode.collectAsStateWithLifecycle()
     var nonce by remember { mutableStateOf(0) }
+
+    // A fresh token each time the screen opens: a photographed QR stops
+    // working once it ages out instead of granting permanent access.
+    LaunchedEffect(Unit) { core.rotateToken() }
 
     val payloadText = remember(token, nonce, state.settings.deviceName, state.settings.privateMode) {
         core.json.encodeToString(

@@ -47,6 +47,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ir.ghasedak.app.core.Fmt
 import ir.ghasedak.app.data.Core
+import ir.ghasedak.app.util.PublicStore
 import ir.ghasedak.app.data.Direction
 import ir.ghasedak.app.data.TransferItem
 import ir.ghasedak.app.data.TransferStatus
@@ -257,10 +258,8 @@ private fun errorText(raw: String): String = when (raw) {
 
 fun openFile(context: Context, path: String?, mime: String) {
     if (path == null) return
-    val file = File(path)
-    if (!file.exists()) return
     runCatching {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val uri = PublicStore.uriOf(context, path) ?: return
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mime.ifBlank { "application/octet-stream" })
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -271,10 +270,8 @@ fun openFile(context: Context, path: String?, mime: String) {
 
 fun shareFile(context: Context, path: String?, mime: String) {
     if (path == null) return
-    val file = File(path)
-    if (!file.exists()) return
     runCatching {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val uri = PublicStore.uriOf(context, path) ?: return
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = mime.ifBlank { "application/octet-stream" }
             putExtra(Intent.EXTRA_STREAM, uri)

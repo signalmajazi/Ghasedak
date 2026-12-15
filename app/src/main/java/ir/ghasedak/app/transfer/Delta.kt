@@ -26,12 +26,15 @@ object Delta {
 
     fun blockHashes(file: File): List<String> {
         val out = ArrayList<String>((file.length() / BLOCK + 1).toInt())
+        val md = MessageDigest.getInstance("SHA-256")
         file.inputStream().buffered(BLOCK).use { input ->
             val buf = ByteArray(BLOCK)
             while (true) {
                 val n = readFully(input, buf)
                 if (n <= 0) break
-                out.add(hex(MessageDigest.getInstance("SHA-256").digest(buf.copyOf(n))))
+                md.reset()
+                md.update(buf, 0, n)
+                out.add(hex(md.digest()))
             }
         }
         return out
@@ -50,14 +53,16 @@ object Delta {
             out.write(MAGIC.toByteArray(Charsets.US_ASCII))
             out.writeInt(BLOCK)
             out.writeLong(total)
+            val md = MessageDigest.getInstance("SHA-256")
             newFile.inputStream().buffered(BLOCK).use { input ->
                 val buf = ByteArray(BLOCK)
                 var done = 0L
                 while (true) {
                     val n = readFully(input, buf)
                     if (n <= 0) break
-                    val block = if (n == BLOCK) buf else buf.copyOf(n)
-                    val h = hex(MessageDigest.getInstance("SHA-256").digest(block))
+                    md.reset()
+                    md.update(buf, 0, n)
+                    val h = hex(md.digest())
                     val idx = index[h]
                     if (idx != null) {
                         out.writeByte(OP_COPY)
@@ -66,7 +71,7 @@ object Delta {
                     } else {
                         out.writeByte(OP_DATA)
                         out.writeInt(n)
-                        out.write(block, 0, n)
+                        out.write(buf, 0, n)
                     }
                     done += n
                     onProgress(done, total)
@@ -88,6 +93,7 @@ object Delta {
                 val total = patch.readLong()
                 DataOutputStream(BufferedOutputStream(FileOutputStream(outFile), BLOCK)).use { out ->
                     val copyBuf = ByteArray(blockSize)
+                    val dataBuf = ByteArray(blockSize)
                     var written = 0L
                     while (true) {
                         val op = patch.readUnsignedByte()
@@ -95,6 +101,7 @@ object Delta {
                             OP_COPY -> {
                                 val idx = patch.readInt()
                                 val len = patch.readInt()
+                                if (idx < 0 || len < 0 || len > blockSize) return false
                                 old.seek(idx.toLong() * blockSize)
                                 var remaining = len
                                 while (remaining > 0) {
@@ -107,9 +114,9 @@ object Delta {
                             }
                             OP_DATA -> {
                                 val len = patch.readInt()
-                                val buf = ByteArray(len)
-                                patch.readFully(buf)
-                                out.write(buf)
+                                if (len < 0 || len > blockSize) return false
+                                patch.readFully(dataBuf, 0, len)
+                                out.write(dataBuf, 0, len)
                                 written += len
                             }
                             OP_END -> {

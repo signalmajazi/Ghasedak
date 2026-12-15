@@ -16,14 +16,17 @@ import ir.ghasedak.app.net.SendResult
 import ir.ghasedak.app.net.TransferClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
-import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Outgoing transfer queue.
@@ -37,8 +40,11 @@ class TransferEngine(private val core: Core) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val client = TransferClient(core)
     private val locks = ConcurrentHashMap<String, Mutex>()
-    private val waiting = Collections.synchronizedList(mutableListOf<Job>())
+    private val waiting = mutableListOf<Job>()
+    private val waitingLock = Any()
+    private val activeJobs = AtomicInteger(0)
     private var wakeLock: PowerManager.WakeLock? = null
+    private var ticker: kotlinx.coroutines.Job? = null
 
     private data class Job(
         val peer: PeerDevice,
@@ -47,13 +53,25 @@ class TransferEngine(private val core: Core) {
         val update: UpdateMeta?,
         val groupId: String?,
         val groupName: String?,
-        val itemIds: List<String>
+        val itemIds: List<String>,
+        @Volatile var lastTry: Long = 0L
     )
 
-    fun start() = Unit
+    fun start() {
+        if (ticker?.isActive == true) return
+        ticker = scope.launch {
+            while (isActive) {
+                delay(RETRY_TICK_MS)
+                runCatching { retryWaiting() }
+            }
+        }
+    }
 
     fun stop() {
+        ticker?.cancel()
+        ticker = null
         releaseWake()
+        TransferService.release(core.context)
     }
 
     fun enqueue(peer: PeerDevice, files: List<OutgoingFile>, group: Group?) {
@@ -115,7 +133,7 @@ class TransferEngine(private val core: Core) {
             sha256 = version.sha256
         )
         val outgoing = OutgoingFile(
-            fileId = version.sha256.take(20).ifBlank { id },
+            fileId = version.sha256.take(24).ifBlank { id },
             name = version.fileName,
             size = version.size,
             mime = "application/vnd.android.package-archive",
@@ -136,15 +154,36 @@ class TransferEngine(private val core: Core) {
     }
 
     fun onPeerAvailable(peer: PeerDevice) {
-        val ready = synchronized(waiting) {
+        val ready = synchronized(waitingLock) {
             val matches = waiting.filter { it.peer.id == peer.id }
             waiting.removeAll(matches)
             matches.toList()
         }
         ready.forEach { job ->
-            val updated = job.copy(peer = peer)
+            job.lastTry = System.currentTimeMillis()
             markStatus(job.itemIds, TransferStatus.QUEUED, null)
-            scope.launch { runJob(updated) }
+            scope.launch { runJob(job.copy(peer = peer)) }
+        }
+    }
+
+    /**
+     * Peers stay visible in the list for a while, so a job that failed once
+     * would otherwise wait for a disappear/reappear cycle. This retries quietly
+     * in the background instead.
+     */
+    private fun retryWaiting() {
+        val now = System.currentTimeMillis()
+        val visible = core.peers.value
+        val ready = synchronized(waitingLock) {
+            val due = waiting.filter {
+                visible.containsKey(it.peer.id) && now - it.lastTry > RETRY_DELAY_MS
+            }
+            due.forEach { it.lastTry = now }
+            due.toList()
+        }
+        ready.forEach { job ->
+            val fresh = visible[job.peer.id] ?: return@forEach
+            scope.launch { runJob(job.copy(peer = fresh)) }
         }
     }
 
@@ -152,15 +191,13 @@ class TransferEngine(private val core: Core) {
         val item = core.transferById(itemId) ?: return
         val peer = core.peers.value[item.peerId] ?: return
         if (item.direction != Direction.OUT) return
-        val path = item.localPath
-        val uri = item.contentUri
         val file = OutgoingFile(
-            fileId = UUID.randomUUID().toString().take(12),
+            fileId = UUID.randomUUID().toString().replace("-", "").take(24),
             name = item.fileName,
             size = item.size,
             mime = item.mime,
-            uri = uri,
-            path = path,
+            uri = item.contentUri,
+            path = item.localPath,
             sha256 = item.sha256
         )
         core.upsertTransfer(item.copy(status = TransferStatus.QUEUED, bytesDone = 0, error = null))
@@ -182,7 +219,8 @@ class TransferEngine(private val core: Core) {
     private suspend fun runJob(job: Job) {
         val lock = locks.getOrPut(job.peer.id) { Mutex() }
         lock.withLock {
-            acquireWake()
+            beginWork()
+            job.lastTry = System.currentTimeMillis()
             try {
                 markStatus(job.itemIds, TransferStatus.ACTIVE, null)
                 val result = client.send(
@@ -196,25 +234,48 @@ class TransferEngine(private val core: Core) {
                     onProgress(job, fileId, done, speed)
                 }
                 when (result) {
-                    is SendResult.Success -> markStatus(job.itemIds, TransferStatus.DONE, null, done = true)
-                    is SendResult.Declined -> markStatus(
-                        job.itemIds, TransferStatus.DECLINED, "دریافت‌کننده رد کرد", done = true
-                    )
+                    is SendResult.Success -> {
+                        markStatus(job.itemIds, TransferStatus.DONE, null, done = true)
+                        synchronized(waitingLock) { waiting.removeAll { it === job || it.itemIds == job.itemIds } }
+                    }
+                    is SendResult.Declined -> {
+                        markStatus(job.itemIds, TransferStatus.DECLINED, "دریافت‌کننده رد کرد", done = true)
+                        synchronized(waitingLock) { waiting.removeAll { it.itemIds == job.itemIds } }
+                    }
                     is SendResult.Unreachable -> {
                         markStatus(job.itemIds, TransferStatus.WAITING_PEER, null)
-                        synchronized(waiting) {
+                        synchronized(waitingLock) {
                             if (waiting.none { it.itemIds == job.itemIds }) waiting.add(job)
                         }
                     }
-                    is SendResult.Failed -> markStatus(
-                        job.itemIds, TransferStatus.FAILED, result.message, done = true
-                    )
+                    is SendResult.Failed -> {
+                        markStatus(job.itemIds, TransferStatus.FAILED, result.message, done = true)
+                        synchronized(waitingLock) { waiting.removeAll { it.itemIds == job.itemIds } }
+                    }
                 }
             } catch (e: Exception) {
                 markStatus(job.itemIds, TransferStatus.FAILED, e.message ?: "خطا", done = true)
             } finally {
-                releaseWake()
+                endWork()
+                job.files.filter { it.temporary }.forEach { file ->
+                    runCatching { file.path?.let { File(it).delete() } }
+                }
             }
+        }
+    }
+
+    private fun beginWork() {
+        if (activeJobs.incrementAndGet() == 1) {
+            acquireWake()
+            TransferService.acquire(core.context)
+        }
+    }
+
+    private fun endWork() {
+        if (activeJobs.decrementAndGet() <= 0) {
+            activeJobs.set(0)
+            releaseWake()
+            TransferService.release(core.context)
         }
     }
 
@@ -223,6 +284,7 @@ class TransferEngine(private val core: Core) {
         if (index < 0) return
         val itemId = job.itemIds.getOrNull(index) ?: return
         val item = core.transferById(itemId) ?: return
+        if (item.status == TransferStatus.DONE || item.status == TransferStatus.FAILED) return
         core.upsertTransfer(
             item.copy(bytesDone = done, speed = speed, status = TransferStatus.ACTIVE)
         )
@@ -263,5 +325,10 @@ class TransferEngine(private val core: Core) {
     private fun releaseWake() {
         runCatching { wakeLock?.release() }
         wakeLock = null
+    }
+
+    companion object {
+        private const val RETRY_TICK_MS = 5000L
+        private const val RETRY_DELAY_MS = 8000L
     }
 }

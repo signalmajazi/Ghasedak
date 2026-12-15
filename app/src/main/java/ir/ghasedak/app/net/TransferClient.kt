@@ -6,6 +6,7 @@ import ir.ghasedak.app.core.AcceptedFile
 import ir.ghasedak.app.core.ChunkHeader
 import ir.ghasedak.app.core.Crypto
 import ir.ghasedak.app.core.CryptoBox
+import ir.ghasedak.app.core.FileAck
 import ir.ghasedak.app.core.FileEnd
 import ir.ghasedak.app.core.FileMeta
 import ir.ghasedak.app.core.Hello
@@ -25,6 +26,7 @@ import java.io.FileInputStream
 import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.security.MessageDigest
 import kotlin.math.max
 
 sealed class SendResult {
@@ -50,8 +52,9 @@ class TransferClient(private val core: Core) {
         var socket: Socket? = null
         var wire: Wire? = null
         try {
+            if (peer.ip.isBlank() || peer.port <= 0) return SendResult.Unreachable
             val s = Socket()
-            s.connect(InetSocketAddress(peer.ip, peer.port), 6000)
+            s.connect(InetSocketAddress(peer.ip, peer.port), CONNECT_TIMEOUT_MS)
             s.tcpNoDelay = true
             s.receiveBufferSize = 1024 * 1024
             s.sendBufferSize = 1024 * 1024
@@ -67,14 +70,19 @@ class TransferClient(private val core: Core) {
             )
             wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
             val ackRaw = wire.readRaw() ?: return SendResult.Unreachable
+            if (ackRaw.size > MAX_ACK_BYTES) return SendResult.Failed("پاسخ نامعتبر")
             val ack = runCatching {
                 json.decodeFromString(HelloAck.serializer(), String(ackRaw, Charsets.UTF_8))
             }.getOrNull() ?: return SendResult.Failed("پاسخ نامعتبر")
 
             if (!ack.ok) {
-                return if (ack.reason == "blocked") SendResult.Failed("دستگاه شما مسدود شده است")
-                else SendResult.Failed("اتصال تأیید نشد")
+                return when (ack.reason) {
+                    "blocked" -> SendResult.Failed("دستگاه شما مسدود شده است")
+                    "pairing" -> SendResult.Failed("برای اتصال، بارکد دستگاه مقابل را اسکن کن")
+                    else -> SendResult.Failed("اتصال تأیید نشد")
+                }
             }
+            if (ack.publicKey.isBlank()) return SendResult.Failed("پاسخ نامعتبر")
 
             val peerPublic = Crypto.decodePublic(ack.publicKey)
             val salt = Crypto.sha256(
@@ -82,7 +90,7 @@ class TransferClient(private val core: Core) {
             ).toByteArray(Charsets.UTF_8)
             val key = Crypto.deriveKey(core.keyPair.private, peerPublic, salt)
             wire.setBox(CryptoBox(key))
-            s.soTimeout = 90_000
+            s.soTimeout = READ_TIMEOUT_MS
 
             val metas = files.map {
                 FileMeta(it.fileId, it.name, it.size, it.mime, it.sha256, it.relativePath)
@@ -101,12 +109,12 @@ class TransferClient(private val core: Core) {
             val reply = runCatching {
                 json.decodeFromString(OfferReply.serializer(), replyFrame.header)
             }.getOrNull() ?: return SendResult.Failed("پاسخ نامعتبر")
-            if (reply.accepted.isEmpty() && reply.mode != "delta") return SendResult.Declined
+            if (reply.mode != "delta" && reply.accepted.isEmpty()) return SendResult.Declined
 
             return if (reply.mode == "delta" && update != null) {
-                sendDelta(wire, peer, files, update, reply.oldHashes, onProgress)
+                sendDelta(wire, files, update, reply.oldHashes, onProgress)
             } else {
-                sendFull(wire, peer, files, reply.accepted, onProgress)
+                sendFull(wire, files, reply.accepted, onProgress)
             }
         } catch (e: Exception) {
             return if (socket?.isConnected != true) SendResult.Unreachable
@@ -120,30 +128,31 @@ class TransferClient(private val core: Core) {
 
     private fun sendFull(
         wire: Wire,
-        peer: PeerDevice,
         files: List<OutgoingFile>,
         accepted: List<AcceptedFile>,
         onProgress: (String, Long, Long) -> Unit
     ): SendResult {
         for (acc in accepted) {
             val file = files.firstOrNull { it.fileId == acc.fileId } ?: continue
+            val start = acc.fromOffset.coerceIn(0L, file.size)
             val meter = Meter(file.size, onProgress)
-            openSource(file)?.use { input ->
-                skipFully(input, acc.fromOffset)
-                meter.start(acc.fromOffset)
-                streamChunks(wire, input, file.fileId, acc.fromOffset) { done ->
+            val digest = MessageDigest.getInstance("SHA-256")
+            val input = openSource(file) ?: return SendResult.Failed("فایل پیدا نشد: ${file.name}")
+            input.use { stream ->
+                skipFully(stream, start, digest)
+                meter.start(start)
+                streamChunks(wire, stream, file.fileId, start, digest) { done ->
                     meter.report(file.fileId, done)
                 }
-            } ?: return SendResult.Failed("فایل پیدا نشد: ${file.name}")
-
-            wire.send(
-                Msg.FILE_END,
-                json.encodeToString(FileEnd.serializer(), FileEnd(file.fileId, file.sha256))
-            )
+            }
+            // The digest covers the whole file, including the part the receiver
+            // already had, so a resumed transfer is verified end to end too.
+            val sha = Crypto.hexOf(digest.digest())
+            wire.send(Msg.FILE_END, json.encodeToString(FileEnd.serializer(), FileEnd(file.fileId, sha)))
             val ack = runCatching { wire.receive() }.getOrNull()
             if (ack != null && ack.type == Msg.FILE_ACK) {
                 val parsed = runCatching {
-                    json.decodeFromString(ir.ghasedak.app.core.FileAck.serializer(), ack.header)
+                    json.decodeFromString(FileAck.serializer(), ack.header)
                 }.getOrNull()
                 if (parsed != null && !parsed.ok) {
                     return SendResult.Failed(parsed.message ?: "دریافت ناقص")
@@ -155,7 +164,6 @@ class TransferClient(private val core: Core) {
 
     private fun sendDelta(
         wire: Wire,
-        peer: PeerDevice,
         files: List<OutgoingFile>,
         update: UpdateMeta,
         oldHashes: List<String>,
@@ -164,7 +172,7 @@ class TransferClient(private val core: Core) {
         val file = files.firstOrNull() ?: return SendResult.Failed("فایل بروزرسانی نیست")
         val source = File(file.path ?: return SendResult.Failed("مسیر نامعتبر"))
         if (!source.exists()) return SendResult.Failed("فایل نسخه پیدا نشد")
-        val patch = File(core.context.cacheDir, "patch-${update.channelId}.bin")
+        val patch = File(core.context.cacheDir, "patch-${core.safeId(update.channelId)}.bin")
         onProgress(file.fileId, 0L, 0L)
         runCatching { Delta.buildPatch(source, oldHashes, patch) }
             .onFailure { return SendResult.Failed("ساخت تفاوت ناموفق") }
@@ -172,10 +180,17 @@ class TransferClient(private val core: Core) {
         val meter = Meter(patch.length(), onProgress)
         FileInputStream(patch).use { input ->
             meter.start(0L)
-            streamChunks(wire, input, file.fileId, 0L) { done -> meter.report(file.fileId, done) }
+            streamChunks(wire, input, file.fileId, 0L, null) { done -> meter.report(file.fileId, done) }
         }
         wire.send(Msg.FILE_END, json.encodeToString(FileEnd.serializer(), FileEnd(file.fileId, null)))
+        val ack = runCatching { wire.receive() }.getOrNull()
         runCatching { patch.delete() }
+        if (ack != null && ack.type == Msg.FILE_ACK) {
+            val parsed = runCatching {
+                json.decodeFromString(FileAck.serializer(), ack.header)
+            }.getOrNull()
+            if (parsed != null && !parsed.ok) return SendResult.Failed(parsed.message ?: "دریافت ناقص")
+        }
         return SendResult.Success
     }
 
@@ -184,6 +199,7 @@ class TransferClient(private val core: Core) {
         input: InputStream,
         fileId: String,
         startOffset: Long,
+        digest: MessageDigest?,
         onChunk: (Long) -> Unit
     ) {
         val buffer = ByteArray(Wire.CHUNK_SIZE)
@@ -191,9 +207,9 @@ class TransferClient(private val core: Core) {
         while (true) {
             val n = readFully(input, buffer)
             if (n <= 0) break
-            val payload = if (n == buffer.size) buffer else buffer.copyOf(n)
+            digest?.update(buffer, 0, n)
             val header = ChunkHeader(fileId, offset, n)
-            wire.send(Msg.CHUNK, json.encodeToString(ChunkHeader.serializer(), header), payload)
+            wire.send(Msg.CHUNK, json.encodeToString(ChunkHeader.serializer(), header), buffer, 0, n)
             offset += n
             onChunk(offset)
         }
@@ -203,8 +219,9 @@ class TransferClient(private val core: Core) {
         var socket: Socket? = null
         var wire: Wire? = null
         try {
+            if (peer.ip.isBlank() || peer.port <= 0) return false
             val s = Socket()
-            s.connect(InetSocketAddress(peer.ip, peer.port), 6000)
+            s.connect(InetSocketAddress(peer.ip, peer.port), CONNECT_TIMEOUT_MS)
             socket = s
             wire = Wire(s.getInputStream(), s.getOutputStream())
             val hello = Hello(
@@ -216,12 +233,14 @@ class TransferClient(private val core: Core) {
             )
             wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
             val ackRaw = wire.readRaw() ?: return false
+            if (ackRaw.size > MAX_ACK_BYTES) return false
             val ack = json.decodeFromString(HelloAck.serializer(), String(ackRaw, Charsets.UTF_8))
-            if (!ack.ok) return false
+            if (!ack.ok || ack.publicKey.isBlank()) return false
             val salt = Crypto.sha256(listOf(core.deviceId, ack.id).sorted().joinToString("|"))
                 .toByteArray(Charsets.UTF_8)
             val key = Crypto.deriveKey(core.keyPair.private, Crypto.decodePublic(ack.publicKey), salt)
             wire.setBox(CryptoBox(key))
+            s.soTimeout = READ_TIMEOUT_MS
             wire.send(
                 Msg.TEXT,
                 json.encodeToString(TextMsg.serializer(), TextMsg(text, System.currentTimeMillis()))
@@ -243,12 +262,13 @@ class TransferClient(private val core: Core) {
         }.getOrNull()
     }
 
-    private fun skipFully(input: InputStream, count: Long) {
+    private fun skipFully(input: InputStream, count: Long, digest: MessageDigest?) {
         var left = count
-        val buf = ByteArray(64 * 1024)
+        val buf = ByteArray(128 * 1024)
         while (left > 0) {
             val n = input.read(buf, 0, minOf(left, buf.size.toLong()).toInt())
             if (n <= 0) break
+            digest?.update(buf, 0, n)
             left -= n
         }
     }
@@ -280,7 +300,7 @@ class TransferClient(private val core: Core) {
         fun report(fileId: String, done: Long) {
             val now = System.currentTimeMillis()
             val dt = now - lastAt
-            if (dt >= 400) {
+            if (lastAt > 0L && dt >= 300) {
                 val delta = max(0L, done - lastBytes)
                 speed = (delta * 1000) / dt
                 lastAt = now
@@ -288,5 +308,11 @@ class TransferClient(private val core: Core) {
             }
             sink(fileId, done.coerceAtMost(if (total > 0) total else done), speed)
         }
+    }
+
+    companion object {
+        private const val CONNECT_TIMEOUT_MS = 6000
+        private const val READ_TIMEOUT_MS = 120_000
+        private const val MAX_ACK_BYTES = 64 * 1024
     }
 }

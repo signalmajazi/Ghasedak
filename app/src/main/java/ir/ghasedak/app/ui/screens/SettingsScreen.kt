@@ -256,7 +256,23 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
         item {
             GCard {
                 SectionHeader(title = "ذخیره‌سازی", icon = Icons.Rounded.Folder)
-                RowLabel("مسیر دریافت", core.incomingDir().absolutePath)
+                RowLabel(
+                    "مسیر دریافت",
+                    if (settings.saveToMediaStore) "Downloads/Ghasedak" else core.incomingDir().absolutePath
+                )
+                DividerLine()
+                SettingRow(
+                    title = "ذخیره در پوشهٔ دانلود",
+                    subtitle = "فایل‌ها جای پیدا هستند؛ اگر خاموش شود در حافظهٔ خود برنامه می‌مانند",
+                    trailing = {
+                        Switch(
+                            checked = settings.saveToMediaStore,
+                            onCheckedChange = { on ->
+                                core.updateSettings { it.copy(saveToMediaStore = on) }
+                            }
+                        )
+                    }
+                )
                 DividerLine()
                 SettingRow(
                     title = "پاک‌کردن تاریخچه",

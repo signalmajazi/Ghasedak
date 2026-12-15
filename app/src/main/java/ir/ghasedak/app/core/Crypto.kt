@@ -97,29 +97,64 @@ object Crypto {
         return out
     }
 
+    /** IV length plus the 128 bit GCM tag. */
+    const val OVERHEAD = IV_LEN + GCM_TAG_BITS / 8
+
     fun seal(key: SecretKey, plain: ByteArray): ByteArray {
+        val out = ByteArray(plain.size + OVERHEAD)
+        val n = sealInto(key, plain, 0, plain.size, out)
+        return out.copyOf(n)
+    }
+
+    /** Seals [len] bytes of [plain] into [out], returning the written length. */
+    fun sealInto(key: SecretKey, plain: ByteArray, off: Int, len: Int, out: ByteArray): Int {
         val iv = randomBytes(IV_LEN)
+        System.arraycopy(iv, 0, out, 0, IV_LEN)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-        val ct = cipher.doFinal(plain)
-        val out = ByteArray(iv.size + ct.size)
-        System.arraycopy(iv, 0, out, 0, iv.size)
-        System.arraycopy(ct, 0, out, iv.size, ct.size)
-        return out
+        return IV_LEN + cipher.doFinal(plain, off, len, out, IV_LEN)
     }
 
     fun open(key: SecretKey, packed: ByteArray): ByteArray {
-        require(packed.size > IV_LEN) { "bad frame" }
-        val iv = packed.copyOfRange(0, IV_LEN)
-        val ct = packed.copyOfRange(IV_LEN, packed.size)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-        return cipher.doFinal(ct)
+        require(packed.size > OVERHEAD) { "bad frame" }
+        val out = ByteArray(packed.size - OVERHEAD)
+        val n = openInto(key, packed, 0, packed.size, out)
+        return out.copyOf(n)
     }
 
-    fun sha256(bytes: ByteArray): String {
-        val d = MessageDigest.getInstance("SHA-256").digest(bytes)
-        return d.joinToString("") { "%02x".format(it) }
+    /** Decrypts [len] bytes of [packed] into [out], returning the plaintext length. */
+    fun openInto(key: SecretKey, packed: ByteArray, off: Int, len: Int, out: ByteArray): Int {
+        if (len <= OVERHEAD) throw IllegalArgumentException("bad frame")
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            key,
+            GCMParameterSpec(GCM_TAG_BITS, packed, off, IV_LEN)
+        )
+        return cipher.doFinal(packed, off + IV_LEN, len - IV_LEN, out, 0)
+    }
+
+    fun sha256(bytes: ByteArray): String = hex(MessageDigest.getInstance("SHA-256").digest(bytes))
+
+    fun hexOf(bytes: ByteArray): String = hex(bytes)
+
+    private fun hex(bytes: ByteArray): String {
+        val digits = "0123456789abcdef"
+        val out = StringBuilder(bytes.size * 2)
+        for (b in bytes) {
+            val v = b.toInt() and 0xFF
+            out.append(digits[v ushr 4]).append(digits[v and 0x0F])
+        }
+        return out.toString()
+    }
+
+    /** Compares two secrets without leaking where they differ. */
+    fun constantTimeEquals(a: String?, b: String?): Boolean {
+        if (a == null || b == null) return false
+        return MessageDigest.isEqual(
+            a.toByteArray(Charsets.UTF_8),
+            b.toByteArray(Charsets.UTF_8)
+        )
     }
 
     fun sha256(text: String): String = sha256(text.toByteArray(Charsets.UTF_8))
@@ -135,7 +170,7 @@ object Crypto {
             total += n
             onProgress?.invoke(total)
         }
-        return md.digest().joinToString("") { "%02x".format(it) }
+        return hex(md.digest())
     }
 
     fun sha256File(file: File): String = file.inputStream().use { sha256Stream(it) }
@@ -151,4 +186,8 @@ object Crypto {
 class CryptoBox(private val key: SecretKey) {
     fun seal(plain: ByteArray): ByteArray = Crypto.seal(key, plain)
     fun open(packed: ByteArray): ByteArray = Crypto.open(key, packed)
+    fun sealInto(plain: ByteArray, off: Int, len: Int, out: ByteArray): Int =
+        Crypto.sealInto(key, plain, off, len, out)
+    fun openInto(packed: ByteArray, off: Int, len: Int, out: ByteArray): Int =
+        Crypto.openInto(key, packed, off, len, out)
 }

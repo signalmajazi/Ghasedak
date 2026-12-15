@@ -54,6 +54,9 @@ data class IncomingRequest(
 class Core(val context: Context) {
 
     companion object {
+        private const val TOKEN_TTL_MS = 10 * 60 * 1000L
+        private const val TOKEN_ROTATE_MS = 5 * 60 * 1000L
+
         @Volatile
         private var instance: Core? = null
 
@@ -93,6 +96,9 @@ class Core(val context: Context) {
     private val _code = MutableStateFlow(Crypto.numericCode())
     val token: StateFlow<String> = _token.asStateFlow()
     val pairingCode: StateFlow<String> = _code.asStateFlow()
+
+    /** Tokens handed out recently stay valid for a short while, then expire. */
+    private val recentTokens = ConcurrentHashMap<String, Long>()
 
     val peers = MutableStateFlow<Map<String, PeerDevice>>(emptyMap())
     val activeSessions = MutableStateFlow<Map<String, Int>>(emptyMap())
@@ -233,9 +239,21 @@ class Core(val context: Context) {
         scope.launch {
             while (true) {
                 delay(6000)
-                val cutoff = System.currentTimeMillis() - 15000
-                val alive = peers.value.filterValues { it.lastSeen > cutoff || activeSessions.value.containsKey(it.id) }
+                val now = System.currentTimeMillis()
+                val cutoff = now - 15000
+                val keepTrustedUntil = now - 10 * 60 * 1000
+                val alive = peers.value.filterValues {
+                    it.lastSeen > cutoff ||
+                        activeSessions.value.containsKey(it.id) ||
+                        (it.trusted && it.lastSeen > keepTrustedUntil)
+                }
                 if (alive.size != peers.value.size) peers.value = alive
+            }
+        }
+        scope.launch {
+            while (true) {
+                delay(TOKEN_ROTATE_MS)
+                rotateToken()
             }
         }
     }
@@ -250,19 +268,41 @@ class Core(val context: Context) {
     }
 
     fun rotateToken() {
+        val previous = _token.value
+        val now = System.currentTimeMillis()
+        recentTokens[previous] = now
+        recentTokens.entries.removeAll { now - it.value > TOKEN_TTL_MS }
         _token.value = Crypto.randomToken()
+        _code.value = Crypto.numericCode()
+    }
+
+    /** The numeric code is single use: a successful pairing retires it. */
+    fun rotatePairingCode() {
         _code.value = Crypto.numericCode()
     }
 
     // --------------------------------------------------------------- access
 
-    fun isTrusted(id: String): Boolean = _state.value.trusted.any { it.id == id }
+    /**
+     * A trusted id only counts together with the key it was trusted with,
+     * otherwise any device on the network could claim a known id.
+     */
+    fun isTrusted(id: String, publicKey: String? = null): Boolean {
+        val entry = _state.value.trusted.firstOrNull { it.id == id } ?: return false
+        if (publicKey.isNullOrBlank()) return true
+        return Crypto.constantTimeEquals(entry.publicKey, publicKey)
+    }
+
     fun isBlocked(id: String): Boolean = _state.value.blocked.contains(id)
 
     fun trustPeer(id: String, name: String, publicKey: String) {
-        if (isTrusted(id)) return
+        val existing = _state.value.trusted.firstOrNull { it.id == id }
+        if (existing != null && Crypto.constantTimeEquals(existing.publicKey, publicKey)) return
         mutateState {
-            it.copy(trusted = it.trusted + TrustedPeer(id, name, publicKey, System.currentTimeMillis()))
+            it.copy(
+                trusted = it.trusted.filterNot { peer -> peer.id == id } +
+                    TrustedPeer(id, name, publicKey, System.currentTimeMillis())
+            )
         }
     }
 
@@ -286,7 +326,10 @@ class Core(val context: Context) {
 
     fun tokenMatches(candidate: String?): Boolean {
         if (candidate.isNullOrBlank()) return false
-        return candidate == _token.value || candidate == _code.value
+        if (Crypto.constantTimeEquals(candidate, _token.value)) return true
+        if (Crypto.constantTimeEquals(candidate, _code.value)) return true
+        val issued = recentTokens[candidate] ?: return false
+        return System.currentTimeMillis() - issued <= TOKEN_TTL_MS
     }
 
     // --------------------------------------------------------------- groups
@@ -539,17 +582,35 @@ class Core(val context: Context) {
             }
             val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
             if (size <= 0) {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    size = stream.available().toLong()
-                }
+                size = runCatching {
+                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+                        ?: -1L
+                }.getOrDefault(-1L)
+            }
+            var path: String? = null
+            if (size <= 0) {
+                // Some providers refuse to report a size; stage a copy so the
+                // file can still be streamed instead of silently disappearing.
+                val cached = File(context.cacheDir, "out-${UUID.randomUUID()}.bin")
+                val copied = context.contentResolver.openInputStream(uri)?.use { input ->
+                    cached.outputStream().use { out -> input.copyTo(out, 256 * 1024) }
+                    true
+                } ?: false
+                if (!copied) return null
+                size = cached.length()
+                path = cached.absolutePath
             }
             if (size <= 0) return null
             OutgoingFile(
-                fileId = Crypto.sha256("$name|$size").take(20),
+                // A unique id per picked file: two files can share a name and a
+                // size, and a shared id would resume one into the other.
+                fileId = UUID.randomUUID().toString().replace("-", "").take(24),
                 name = name,
                 size = size,
                 mime = mime,
-                uri = uri.toString()
+                uri = if (path == null) uri.toString() else null,
+                path = path,
+                temporary = path != null
             )
         }.getOrNull()
     }
@@ -581,6 +642,12 @@ class Core(val context: Context) {
         if (name.isBlank() || name == "." || name == "..") name = "file"
         if (name.length > 120) name = name.take(120)
         return name
+    }
+
+    /** Makes an id from the wire safe to use as part of a file name. */
+    fun safeId(raw: String): String {
+        val cleaned = raw.replace(Regex("[^A-Za-z0-9._-]"), "").take(48)
+        return cleaned.ifBlank { "x" }
     }
 
     fun uniqueTarget(dir: File, name: String): File {
@@ -688,5 +755,7 @@ data class OutgoingFile(
     val uri: String? = null,
     val path: String? = null,
     val sha256: String? = null,
-    val relativePath: String? = null
+    val relativePath: String? = null,
+    /** True when [path] is a cache copy that should be removed after sending. */
+    val temporary: Boolean = false
 )
