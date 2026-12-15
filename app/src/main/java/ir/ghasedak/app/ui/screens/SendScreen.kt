@@ -216,8 +216,12 @@ fun SendScreen(
                     }
                 )
             }
-            items(selectedFiles.size, key = { selectedFiles[it].fileId + it }) { index ->
-                val file = selectedFiles[index]
+            // Snapshot the list before handing it to LazyColumn: the key
+            // lambda must never index into the mutable state list, because the
+            // list is cleared right after "send" and that used to crash with
+            // IndexOutOfBoundsException while the screen was animating out.
+            val filesNow = selectedFiles.toList()
+            items(filesNow, key = { it.fileId }) { file ->
                 GCard(padding = 10.dp) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         FileBadge(file.mime, file.name, size = 38.dp)
@@ -238,7 +242,7 @@ fun SendScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        IconButton(onClick = { selectedFiles.removeAt(index) }) {
+                        IconButton(onClick = { selectedFiles.removeAll { it.fileId == file.fileId } }) {
                             Icon(Icons.Rounded.Close, "حذف", tint = c.muted, modifier = Modifier.size(18.dp))
                         }
                     }

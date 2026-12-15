@@ -26,6 +26,7 @@ import ir.ghasedak.app.transfer.Delta
 import ir.ghasedak.app.transfer.TransferService
 import ir.ghasedak.app.util.Notify
 import ir.ghasedak.app.util.PublicStore
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -74,7 +75,10 @@ private const val SERVER_PORT_LAST = 8807
  */
 class TransferServer(private val core: Core) {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Background work must never take the app down with it.
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> }
+    )
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     private val active = ConcurrentHashMap<String, Wire>()

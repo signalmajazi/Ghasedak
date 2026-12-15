@@ -14,6 +14,8 @@ import ir.ghasedak.app.data.TransferItem
 import ir.ghasedak.app.data.TransferStatus
 import ir.ghasedak.app.net.SendResult
 import ir.ghasedak.app.net.TransferClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,7 +39,11 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class TransferEngine(private val core: Core) {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Any exception that escapes a background job is swallowed here instead
+    // of reaching the default handler, which on Android kills the whole app.
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> }
+    )
     private val client = TransferClient(core)
     private val locks = ConcurrentHashMap<String, Mutex>()
     private val waiting = mutableListOf<Job>()
@@ -228,9 +234,11 @@ class TransferEngine(private val core: Core) {
     private suspend fun runJob(job: Job) {
         val lock = locks.getOrPut(job.peer.id) { Mutex() }
         lock.withLock {
-            beginWork()
+            var begun = false
             job.lastTry = System.currentTimeMillis()
             try {
+                begun = true
+                beginWork()
                 markStatus(job.itemIds, TransferStatus.ACTIVE, null)
                 val result = client.send(
                     peer = job.peer,
@@ -273,26 +281,30 @@ class TransferEngine(private val core: Core) {
                         }
                     }
                 }
-            } catch (e: Exception) {
-                markStatus(job.itemIds, TransferStatus.FAILED, e.message ?: "خطا", done = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                runCatching {
+                    markStatus(job.itemIds, TransferStatus.FAILED, e.message ?: "خطا", done = true)
+                }
             } finally {
-                endWork()
+                runCatching { endWork() }
             }
         }
     }
 
     private fun beginWork() {
         if (activeJobs.incrementAndGet() == 1) {
-            acquireWake()
-            TransferService.acquire(core.context)
+            runCatching { acquireWake() }
+            runCatching { TransferService.acquire(core.context) }
         }
     }
 
     private fun endWork() {
         if (activeJobs.decrementAndGet() <= 0) {
             activeJobs.set(0)
-            releaseWake()
-            TransferService.release(core.context)
+            runCatching { releaseWake() }
+            runCatching { TransferService.release(core.context) }
         }
     }
 

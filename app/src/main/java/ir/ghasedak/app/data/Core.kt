@@ -18,6 +18,7 @@ import ir.ghasedak.app.security.AppLock
 import ir.ghasedak.app.transfer.TransferEngine
 import ir.ghasedak.app.util.Notify
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -97,7 +98,10 @@ class Core(val context: Context) {
     /** App lock: PIN hash and fingerprint preference (stored outside the state file). */
     val lock = AppLock(context)
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Background work must never take the app down with it.
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> }
+    )
     private val stateFile = File(context.filesDir, "ghasedak-state.json")
 
     private val _state = MutableStateFlow(PersistedState())

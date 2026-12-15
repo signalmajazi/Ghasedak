@@ -6,18 +6,31 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import ir.ghasedak.app.MainActivity
 import ir.ghasedak.app.R
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Keeps a transfer alive while the screen is off or the app is in the
  * background. Android freezes plain background processes after a while, which
  * is exactly when a long file would otherwise stall.
+ *
+ * Android starts a foreground service in two steps: [startForegroundService]
+ * asks the system to create it, and [onStartCommand] must call
+ * [startForeground] within a few seconds or Android kills the app with
+ * "Context.startForegroundService() did not then call Service.startForeground()".
+ * Stopping the service from the outside before that call happens (which is
+ * what used to happen when a send failed instantly, e.g. the peer was not
+ * reachable) triggers the very same crash. So the service is only stopped
+ * externally once it has actually reached the foreground; otherwise it stops
+ * itself right after startForeground() when no transfer needs it anymore.
  */
 class TransferService : Service() {
 
@@ -26,20 +39,32 @@ class TransferService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // Android kills the app if a foreground service does not call
-        // startForeground() within a few seconds. If becoming foreground is
-        // refused (e.g. Android 12+ background-start restrictions), stop the
-        // service right away instead of leaving it hanging.
+        // Going foreground must be the first thing, before anything else can
+        // fail or block.
         val foreground = runCatching {
             createChannel()
-            startForeground(NOTIFICATION_ID, buildNotification())
+            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), type)
             true
         }.getOrDefault(false)
         if (!foreground) {
+            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
             runCatching { stopSelf() }
             return START_NOT_STICKY
         }
+        foregroundStarted = true
         acquireWifiLock()
+        // The transfer may already have finished (or failed) while the service
+        // was starting. Now that startForeground() has been called, stopping
+        // is safe.
+        if (holders.get() <= 0) {
+            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+            stopSelf()
+        }
         return START_NOT_STICKY
     }
 
@@ -62,6 +87,8 @@ class TransferService : Service() {
     }
 
     override fun onDestroy() {
+        foregroundStarted = false
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         runCatching { wifiLock?.release() }
         wifiLock = null
         super.onDestroy()
@@ -106,37 +133,39 @@ class TransferService : Service() {
         private const val CHANNEL_ID = "ghasedak_transfer"
         private const val NOTIFICATION_ID = 41
 
-        private val holders = java.util.concurrent.atomic.AtomicInteger(0)
+        private val holders = AtomicInteger(0)
         private val lock = Any()
+
+        /** True between a successful startForeground() and onDestroy(). */
+        @Volatile
+        private var foregroundStarted = false
 
         /** Reference counted so outgoing and incoming transfers share one notification. */
         fun acquire(context: Context) {
-            val shouldStart = synchronized(lock) {
-                val previous = holders.getAndIncrement()
-                previous == 0
-            }
-            if (!shouldStart) return
-            val started = runCatching {
-                ContextCompat.startForegroundService(
-                    context, Intent(context, TransferService::class.java)
-                )
-            }.isSuccess
-            if (!started) {
-                synchronized(lock) {
-                    if (holders.decrementAndGet() < 0) holders.set(0)
-                }
+            synchronized(lock) {
+                val was = holders.getAndIncrement()
+                if (was != 0) return
+                val started = runCatching {
+                    ContextCompat.startForegroundService(
+                        context, Intent(context, TransferService::class.java)
+                    )
+                }.isSuccess
+                if (!started) holders.set(0)
             }
         }
 
         fun release(context: Context) {
-            val shouldStop = synchronized(lock) {
+            synchronized(lock) {
                 val left = holders.decrementAndGet()
-                if (left <= 0) {
-                    holders.set(0)
-                    true
-                } else false
+                if (left > 0) return
+                holders.set(0)
+                // Only stop a service that is already in the foreground.
+                // Stopping a service that is still being started makes Android
+                // kill the app ("did not then call startForeground()"). In that
+                // case onStartCommand() sees holders == 0 and stops the service
+                // itself right after startForeground().
+                if (foregroundStarted) stop(context)
             }
-            if (shouldStop) stop(context)
         }
 
         private fun stop(context: Context) {
