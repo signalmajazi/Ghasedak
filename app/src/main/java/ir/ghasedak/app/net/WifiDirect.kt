@@ -79,44 +79,7 @@ class WifiDirect(context: Context) {
         if (receiver != null) return
         val r = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                when (intent?.action) {
-                    WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
-                        val enabled = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1) ==
-                            WifiP2pManager.WIFI_P2P_STATE_ENABLED
-                        _state.value = _state.value.copy(
-                            enabled = enabled,
-                            message = if (!enabled) "وای‌فای خاموش است" else _state.value.message
-                        )
-                        if (enabled) {
-                            requestInfo()
-                            requestPeers()
-                        }
-                    }
-                    WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
-                        requestInfo()
-                        requestPeers()
-                    }
-                    WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
-                        requestPeers()
-                    }
-                    WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION -> {
-                        @Suppress("DEPRECATION")
-                        val self = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_DEVICE, WifiP2pDevice::class.java)
-                        } else {
-                            @Suppress("DEPRECATION")
-                            intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_DEVICE)
-                        }
-                        if (self != null && _state.value.message == null) {
-                            _state.value = _state.value.copy(
-                                message = when (self.status) {
-                                    WifiP2pDevice.CONNECTED -> "به گروه وصل شد"
-                                    else -> null
-                                }
-                            )
-                        }
-                    }
-                }
+                runCatching { handleBroadcast(intent) }
             }
         }
         receiver = r
@@ -134,6 +97,47 @@ class WifiDirect(context: Context) {
             }
         }
         if (hasPermission(appContext)) requestInfo()
+    }
+
+    private fun handleBroadcast(intent: Intent?) {
+        when (intent?.action) {
+            WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
+                val enabled = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1) ==
+                    WifiP2pManager.WIFI_P2P_STATE_ENABLED
+                _state.value = _state.value.copy(
+                    enabled = enabled,
+                    message = if (!enabled) "وای‌فای خاموش است" else _state.value.message
+                )
+                if (enabled) {
+                    requestInfo()
+                    requestPeers()
+                }
+            }
+            WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
+                requestInfo()
+                requestPeers()
+            }
+            WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
+                requestPeers()
+            }
+            WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION -> {
+                @Suppress("DEPRECATION")
+                val self = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_DEVICE, WifiP2pDevice::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_DEVICE)
+                }
+                if (self != null && _state.value.message == null) {
+                    _state.value = _state.value.copy(
+                        message = when (self.status) {
+                            WifiP2pDevice.CONNECTED -> "به گروه وصل شد"
+                            else -> null
+                        }
+                    )
+                }
+            }
+        }
     }
 
     fun stop() {

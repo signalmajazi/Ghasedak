@@ -6,6 +6,7 @@ import ir.ghasedak.app.data.PeerDevice
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,6 +35,10 @@ data class DiscoveryPacket(
  * Every device periodically broadcasts a small UDP packet on the discovery
  * port and listens for the same packets from others. No internet, no router
  * configuration, no DNS.
+ *
+ * The UDP socket is bound on the IO dispatcher: binding a DatagramSocket on
+ * the main thread throws NetworkOnMainThreadException on Android, which used
+ * to leave discovery silently dead (nearby devices never showed up).
  */
 class Discovery(
     private val context: Context,
@@ -49,51 +54,61 @@ class Discovery(
     var onPeerDisappeared: ((String) -> Unit)? = null
 
     private var socket: DatagramSocket? = null
+    private var startJob: Job? = null
     private var receiveJob: Job? = null
     private var announceJob: Job? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
     fun start(scope: CoroutineScope) {
-        if (socket != null) return
-        try {
-            val lock = (context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
-                ?.createMulticastLock("ghasedak-discovery")
-            lock?.setReferenceCounted(false)
-            lock?.acquire()
-            multicastLock = lock
-
-            val s = DatagramSocket(null)
-            s.reuseAddress = true
-            s.broadcast = true
-            s.bind(InetSocketAddress(port))
-            s.soTimeout = 2000
+        if (startJob?.isActive == true || socket != null) return
+        startJob = scope.launch(Dispatchers.IO) {
+            val s = bindSocket() ?: return@launch
             socket = s
-        } catch (e: Exception) {
-            socket = null
-            return
-        }
-
-        receiveJob = scope.launch(Dispatchers.IO) {
-            val buffer = ByteArray(2048)
-            while (isActive) {
-                val s = socket ?: break
-                try {
-                    val packet = DatagramPacket(buffer, buffer.size)
-                    s.receive(packet)
-                    val text = String(packet.data, 0, packet.length, Charsets.UTF_8)
-                    handlePacket(text, packet.address.hostAddress ?: continue)
-                } catch (_: SocketTimeoutException) {
-                } catch (_: Exception) {
-                    delay(200)
+            receiveJob = launch { receiveLoop(s) }
+            announceJob = launch {
+                while (isActive) {
+                    announce()
+                    delay(2500)
+                    prune()
                 }
             }
         }
+    }
 
-        announceJob = scope.launch(Dispatchers.IO) {
-            while (isActive) {
-                announce()
-                delay(2500)
-                prune()
+    private suspend fun bindSocket(): DatagramSocket? {
+        while (currentCoroutineContext().isActive) {
+            val created = runCatching {
+                val lock = (context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+                    ?.createMulticastLock("ghasedak-discovery")
+                lock?.setReferenceCounted(false)
+                lock?.acquire()
+                multicastLock = lock
+
+                val s = DatagramSocket(null)
+                s.reuseAddress = true
+                s.broadcast = true
+                s.bind(InetSocketAddress(port))
+                s.soTimeout = 2000
+                s
+            }.getOrNull()
+            if (created != null) return created
+            // Another instance may hold the port right now; try again shortly.
+            delay(1500)
+        }
+        return null
+    }
+
+    private suspend fun receiveLoop(s: DatagramSocket) {
+        val buffer = ByteArray(2048)
+        while (currentCoroutineContext().isActive) {
+            try {
+                val packet = DatagramPacket(buffer, buffer.size)
+                s.receive(packet)
+                val text = String(packet.data, 0, packet.length, Charsets.UTF_8)
+                handlePacket(text, packet.address.hostAddress ?: continue)
+            } catch (_: SocketTimeoutException) {
+            } catch (_: Exception) {
+                delay(200)
             }
         }
     }
@@ -153,8 +168,10 @@ class Discovery(
     }
 
     fun stop() {
+        startJob?.cancel()
         receiveJob?.cancel()
         announceJob?.cancel()
+        startJob = null
         receiveJob = null
         announceJob = null
         runCatching { socket?.close() }

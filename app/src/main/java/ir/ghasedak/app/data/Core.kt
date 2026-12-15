@@ -238,6 +238,11 @@ class Core(val context: Context) {
     fun start() {
         if (started) return
         started = true
+        // One broken subsystem must never take the whole app down at launch.
+        runCatching { startInternal() }
+    }
+
+    private fun startInternal() {
         discovery = Discovery(
             context = context,
             localId = deviceId,
@@ -253,29 +258,38 @@ class Core(val context: Context) {
             }
         )
         server = TransferServer(this)
-        server.start()
         engine = TransferEngine(this)
         engine.start()
+
+        // Socket binds happen on background threads. Binding a ServerSocket or
+        // DatagramSocket on the main thread throws NetworkOnMainThreadException
+        // on Android, so the old code bound them inside Application.onCreate
+        // and the swallows left the phone not listening and not discoverable.
+        scope.launch(Dispatchers.IO) {
+            runCatching { server.start() }
+            runCatching { discovery.start(scope) }
+        }
 
         // Wi-Fi Direct is kept ready from launch. Once a group forms, the
         // non-owner calls the owner so both sides learn each other's address
         // and port; from then on sending works in both directions.
-        runCatching {
-            wifiDirect.onGroupFormed = { info, _ ->
-                if (!info.isGroupOwner) {
-                    val ownerIp = info.groupOwnerAddress?.hostAddress ?: P2P_OWNER_IP
-                    scope.launch { registerWithGroupOwner(ownerIp) }
-                } else {
-                    scope.launch(Dispatchers.IO) { discovery.announceNow() }
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                wifiDirect.onGroupFormed = { info, _ ->
+                    if (!info.isGroupOwner) {
+                        val ownerIp = info.groupOwnerAddress?.hostAddress ?: P2P_OWNER_IP
+                        scope.launch { registerWithGroupOwner(ownerIp) }
+                    } else {
+                        scope.launch(Dispatchers.IO) { discovery.announceNow() }
+                    }
                 }
-            }
-            wifiDirect.onGroupLost = {
-                wifiDirect.setMessage(null)
+                wifiDirect.onGroupLost = {
+                    wifiDirect.setMessage(null)
+                }
             }
         }
 
         discovery.onPeerAppeared = { peer -> engine.onPeerAvailable(peer) }
-        discovery.start(scope)
         scope.launch { cleanStagedCopies() }
 
         scope.launch {

@@ -30,11 +30,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
@@ -56,6 +59,8 @@ private const val MAX_OBJECT = 64L * 1024 * 1024 * 1024
 private const val PROGRESS_INTERVAL_MS = 180L
 private const val DECISION_TIMEOUT_MS = 95_000L
 private const val DEFAULT_PORT = 8787
+private const val SERVER_PORT_FIRST = 8787
+private const val SERVER_PORT_LAST = 8807
 
 /**
  * Accepts incoming links on the local network.
@@ -80,18 +85,16 @@ class TransferServer(private val core: Core) {
     private val failures = ConcurrentHashMap<String, Failures>()
 
     fun start() {
-        var socket: ServerSocket? = null
-        for (p in 8787..8807) {
-            socket = runCatching { ServerSocket(p).apply { reuseAddress = true } }.getOrNull()
-            if (socket != null) {
-                core.port = p
-                break
-            }
-        }
-        serverSocket = socket ?: return
+        if (acceptJob?.isActive == true) return
+        // The socket is bound on the IO dispatcher. Binding a ServerSocket on
+        // the main thread throws NetworkOnMainThreadException on Android; the
+        // old code did exactly that from Application.onCreate and the swallow
+        // left the phone not listening at all, so every send failed.
         acceptJob = scope.launch {
+            val socket = bindFirstFreePort() ?: return@launch
+            serverSocket = socket
             while (isActive) {
-                val client = runCatching { serverSocket?.accept() }.getOrNull() ?: break
+                val client = runCatching { socket.accept() }.getOrNull() ?: break
                 if (!slots.tryAcquire()) {
                     runCatching { client.close() }
                     continue
@@ -105,6 +108,25 @@ class TransferServer(private val core: Core) {
                 }
             }
         }
+    }
+
+    private suspend fun bindFirstFreePort(): ServerSocket? {
+        while (currentCoroutineContext().isActive) {
+            for (p in SERVER_PORT_FIRST..SERVER_PORT_LAST) {
+                val s = runCatching {
+                    ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(p))
+                    }
+                }.getOrNull()
+                if (s != null) {
+                    core.port = p
+                    return s
+                }
+            }
+            delay(1500)
+        }
+        return null
     }
 
     fun stop() {

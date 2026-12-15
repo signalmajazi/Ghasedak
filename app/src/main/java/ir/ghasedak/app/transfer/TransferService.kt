@@ -26,8 +26,19 @@ class TransferService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        createChannel()
-        runCatching { startForeground(NOTIFICATION_ID, buildNotification()) }
+        // Android kills the app if a foreground service does not call
+        // startForeground() within a few seconds. If becoming foreground is
+        // refused (e.g. Android 12+ background-start restrictions), stop the
+        // service right away instead of leaving it hanging.
+        val foreground = runCatching {
+            createChannel()
+            startForeground(NOTIFICATION_ID, buildNotification())
+            true
+        }.getOrDefault(false)
+        if (!foreground) {
+            runCatching { stopSelf() }
+            return START_NOT_STICKY
+        }
         acquireWifiLock()
         return START_NOT_STICKY
     }
@@ -96,25 +107,36 @@ class TransferService : Service() {
         private const val NOTIFICATION_ID = 41
 
         private val holders = java.util.concurrent.atomic.AtomicInteger(0)
+        private val lock = Any()
 
         /** Reference counted so outgoing and incoming transfers share one notification. */
         fun acquire(context: Context) {
-            if (holders.incrementAndGet() == 1) start(context)
-        }
-
-        fun release(context: Context) {
-            if (holders.decrementAndGet() <= 0) {
-                holders.set(0)
-                stop(context)
+            val shouldStart = synchronized(lock) {
+                val previous = holders.getAndIncrement()
+                previous == 0
             }
-        }
-
-        private fun start(context: Context) {
-            runCatching {
+            if (!shouldStart) return
+            val started = runCatching {
                 ContextCompat.startForegroundService(
                     context, Intent(context, TransferService::class.java)
                 )
+            }.isSuccess
+            if (!started) {
+                synchronized(lock) {
+                    if (holders.decrementAndGet() < 0) holders.set(0)
+                }
             }
+        }
+
+        fun release(context: Context) {
+            val shouldStop = synchronized(lock) {
+                val left = holders.decrementAndGet()
+                if (left <= 0) {
+                    holders.set(0)
+                    true
+                } else false
+            }
+            if (shouldStop) stop(context)
         }
 
         private fun stop(context: Context) {

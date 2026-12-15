@@ -6,6 +6,6 @@ import ir.ghasedak.app.data.Core
 class GhasedakApp : Application() {
     override fun onCreate() {
         super.onCreate()
-        Core.init(this).start()
+        runCatching { Core.init(this).start() }
     }
 }
