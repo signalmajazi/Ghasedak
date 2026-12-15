@@ -101,9 +101,10 @@ class WifiDirect(context: Context) {
                     }
                     WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION -> {
                         @Suppress("DEPRECATION")
-                        val self = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val self = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_DEVICE, WifiP2pDevice::class.java)
                         } else {
+                            @Suppress("DEPRECATION")
                             intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_DEVICE)
                         }
                         if (self != null && _state.value.message == null) {

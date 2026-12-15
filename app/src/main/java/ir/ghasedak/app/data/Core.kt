@@ -266,7 +266,7 @@ class Core(val context: Context) {
                     val ownerIp = info.groupOwnerAddress?.hostAddress ?: P2P_OWNER_IP
                     scope.launch { registerWithGroupOwner(ownerIp) }
                 } else {
-                    discovery.announceNow()
+                    scope.launch(Dispatchers.IO) { discovery.announceNow() }
                 }
             }
             wifiDirect.onGroupLost = {
