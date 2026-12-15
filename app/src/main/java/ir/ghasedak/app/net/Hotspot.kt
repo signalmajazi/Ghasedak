@@ -116,11 +116,10 @@ class Hotspot(context: Context) {
         return ssid to pass
     }
 
+    // Codes from WifiManager.LocalOnlyHotspotCallback (not all are public API).
     private fun failureText(reason: Int): String = when (reason) {
-        WifiManager.LocalOnlyHotspotCallback.ERROR_IN_USE ->
-            "شبکهٔ موقت در دسترس نیست؛ هات‌اسپات یا شبکهٔ دیگری از برنامه روشن است"
-        WifiManager.LocalOnlyHotspotCallback.ERROR_NO_CHANNEL ->
-            "کانال وای‌فای برای شبکهٔ موقت آزاد نیست؛ چند لحظه بعد دوباره تلاش کن"
+        2 -> "شبکهٔ موقت در دسترس نیست؛ هات‌اسپات یا شبکهٔ دیگری از برنامه روشن است"
+        1 -> "کانال وای‌فای برای شبکهٔ موقت آزاد نیست؛ چند لحظه بعد دوباره تلاش کن"
         else -> "شبکهٔ موقت ساخته نشد (وای‌فای و مجوزها را بررسی کن)"
     }
 
