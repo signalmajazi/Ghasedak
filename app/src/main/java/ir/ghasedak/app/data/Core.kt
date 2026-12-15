@@ -276,6 +276,25 @@ class Core(val context: Context) {
                 rotateToken()
             }
         }
+        scope.launch {
+            // Remember who we have met so a group send can queue a file for a
+            // member who is offline right now.
+            peers.collect { map ->
+                if (map.isEmpty()) return@collect
+                val known = _state.value.knownPeers.associateBy { it.id }.toMutableMap()
+                var changed = false
+                map.forEach { (id, peer) ->
+                    val old = known[id]
+                    if (old == null || old.name != peer.name || old.ip != peer.ip || old.port != peer.port) {
+                        known[id] = peer
+                        changed = true
+                    }
+                }
+                if (changed) {
+                    mutateState { it.copy(knownPeers = known.values.takeLast(60)) }
+                }
+            }
+        }
     }
 
     fun stop() {
@@ -773,6 +792,13 @@ class Core(val context: Context) {
         runCatching { discovery.inject(peer) }
         peers.value = peers.value + (peer.id to peer)
         return peer
+    }
+
+    /** A live peer if it is online, otherwise the last known address of it. */
+    fun resolvePeer(id: String): PeerDevice? {
+        peers.value[id]?.let { return it }
+        val known = _state.value.knownPeers.firstOrNull { it.id == id } ?: return null
+        return known.copy(ip = "", port = 0, lastSeen = 0L)
     }
 
     fun knownPeersInGroup(group: Group): List<PeerDevice> {

@@ -125,7 +125,9 @@ fun SendScreen(
         }
     }
 
-    val targets: List<PeerDevice> = peers.values.filter { selectedPeers.contains(it.id) }
+    // Members who are offline right now are still queued; the engine sends as
+    // soon as they show up on the network.
+    val targets: List<PeerDevice> = selectedPeers.mapNotNull { core.resolvePeer(it) }
     val totalSize = selectedFiles.sumOf { it.size }
 
     LazyColumn(

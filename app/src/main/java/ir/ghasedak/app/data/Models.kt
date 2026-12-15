@@ -114,6 +114,7 @@ data class PersistedState(
     val groups: List<Group> = emptyList(),
     val channels: List<Channel> = emptyList(),
     val trusted: List<TrustedPeer> = emptyList(),
+    val knownPeers: List<PeerDevice> = emptyList(),
     val blocked: List<String> = emptyList(),
     val history: List<TransferItem> = emptyList(),
     val settings: AppSettings = AppSettings(),
