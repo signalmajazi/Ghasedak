@@ -1,9 +1,14 @@
 package ir.ghasedak.app
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -47,6 +52,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
@@ -103,6 +109,24 @@ private fun AppRoot(core: Core) {
     val route = backStack?.destination?.route ?: "home"
     val showBar = tabs.any { it.route == route }
     val snackbar = remember { SnackbarHostState() }
+
+    // Notifications are what tell the other person the file arrived; on
+    // Android 13+ that needs an explicit grant. Android 9 and older also need
+    // the storage permission to write into the public Downloads/Movies folders.
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { }
+    LaunchedEffect(Unit) {
+        val wanted = buildList {
+            if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+            if (Build.VERSION.SDK_INT < 29) add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }.filter {
+            ContextCompat.checkSelfPermission(core.context, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (wanted.isNotEmpty()) {
+            runCatching { permissionLauncher.launch(wanted.toTypedArray()) }
+        }
+    }
 
     val requests by core.requests.collectAsStateWithLifecycle()
     val install by core.pendingInstall.collectAsStateWithLifecycle()

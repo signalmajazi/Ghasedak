@@ -167,7 +167,7 @@ private fun TransferCard(item: TransferItem, core: Core) {
                     )
                     Spacer(Modifier.width(4.dp))
                     Text(
-                        Fmt.fa("${item.peerName.ifBlank { "دستگاه" }} · ${Fmt.size(item.size)}"),
+                        Fmt.ltr(item.peerName.ifBlank { "دستگاه" }) + " · " + Fmt.size(item.size),
                         style = MaterialTheme.typography.labelSmall,
                         color = c.muted,
                         maxLines = 1,
@@ -204,12 +204,28 @@ private fun TransferCard(item: TransferItem, core: Core) {
         if (item.isFinished) {
             Spacer(Modifier.height(6.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    Fmt.timeAgo(item.finishedAt.takeIf { it > 0 } ?: item.createdAt),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = c.muted,
-                    modifier = Modifier.weight(1f)
-                )
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        Fmt.timeAgo(item.finishedAt.takeIf { it > 0 } ?: item.createdAt),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = c.muted
+                    )
+                    if (item.status == TransferStatus.DONE &&
+                        item.direction == Direction.IN &&
+                        item.localPath != null
+                    ) {
+                        val where = PublicStore.describeLocation(item.localPath, item.mime)
+                        if (where != null) {
+                            Text(
+                                "ذخیره در " + Fmt.ltr(where),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
                 if (item.status == TransferStatus.DONE && item.direction == Direction.IN && item.localPath != null) {
                     IconButton(onClick = { openFile(context, item.localPath, item.mime) }) {
                         Icon(Icons.Rounded.OpenInNew, "باز کردن", tint = c.primary, modifier = Modifier.size(18.dp))

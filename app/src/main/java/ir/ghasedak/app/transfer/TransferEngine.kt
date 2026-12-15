@@ -54,7 +54,8 @@ class TransferEngine(private val core: Core) {
         val groupId: String?,
         val groupName: String?,
         val itemIds: List<String>,
-        @Volatile var lastTry: Long = 0L
+        @Volatile var lastTry: Long = 0L,
+        val attempts: Int = 0
     )
 
     fun start() {
@@ -195,7 +196,9 @@ class TransferEngine(private val core: Core) {
         val peer = core.peers.value[item.peerId] ?: return
         if (item.direction != Direction.OUT) return
         val file = OutgoingFile(
-            fileId = UUID.randomUUID().toString().replace("-", "").take(24),
+            // Same id as the history entry, so a retry resumes the partial
+            // file that is already on the receiver.
+            fileId = item.id,
             name = item.fileName,
             size = item.size,
             mime = item.mime,
@@ -252,8 +255,19 @@ class TransferEngine(private val core: Core) {
                         }
                     }
                     is SendResult.Failed -> {
-                        markStatus(job.itemIds, TransferStatus.FAILED, result.message, done = true)
-                        synchronized(waitingLock) { waiting.removeAll { it.itemIds == job.itemIds } }
+                        if (result.retryable && job.attempts < MAX_AUTO_RETRIES) {
+                            // Transient network trouble: try again shortly,
+                            // picking up from the bytes the receiver already has.
+                            markStatus(job.itemIds, TransferStatus.QUEUED, null)
+                            val next = job.copy(attempts = job.attempts + 1)
+                            scope.launch {
+                                delay(RETRY_BACKOFF_MS * (job.attempts + 1))
+                                runJob(next)
+                            }
+                        } else {
+                            markStatus(job.itemIds, TransferStatus.FAILED, result.message, done = true)
+                            synchronized(waitingLock) { waiting.removeAll { it.itemIds == job.itemIds } }
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -330,5 +344,7 @@ class TransferEngine(private val core: Core) {
     companion object {
         private const val RETRY_TICK_MS = 5000L
         private const val RETRY_DELAY_MS = 8000L
+        private const val MAX_AUTO_RETRIES = 2
+        private const val RETRY_BACKOFF_MS = 2500L
     }
 }

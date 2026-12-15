@@ -1,0 +1,104 @@
+package ir.ghasedak.app.util
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import ir.ghasedak.app.MainActivity
+import ir.ghasedak.app.R
+
+/**
+ * User facing notifications: "a file arrived" with a tap-to-open action, and
+ * "someone wants to send you something" when the app is in the background.
+ */
+object Notify {
+
+    private const val CHANNEL_FILES = "ghasedak_files"
+    private const val CHANNEL_REQUESTS = "ghasedak_requests"
+
+    private fun ensureChannels(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        if (manager.getNotificationChannel(CHANNEL_FILES) == null) {
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_FILES,
+                    "فایل‌های دریافتی",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply { description = "اعلان وقتی فایلی دریافت شد" }
+            )
+        }
+        if (manager.getNotificationChannel(CHANNEL_REQUESTS) == null) {
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_REQUESTS,
+                    "درخواست‌های دریافت",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply { description = "اعلان وقتی دستگاهی می‌خواهد فایل بفرستد" }
+            )
+        }
+    }
+
+    private fun openApp(context: Context): PendingIntent = PendingIntent.getActivity(
+        context,
+        0,
+        Intent(context, MainActivity::class.java).addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        ),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+
+    /** Tells the user a file landed, and lets them open it with one tap. */
+    fun received(context: Context, name: String, location: String, mime: String) {
+        runCatching {
+            ensureChannels(context)
+            val view = PublicStore.uriOf(context, location)?.let { uri ->
+                PendingIntent.getActivity(
+                    context,
+                    location.hashCode(),
+                    Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, mime.ifBlank { "application/octet-stream" })
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            }
+            val folder = PublicStore.describeLocation(location, mime)
+            val notification = NotificationCompat.Builder(context, CHANNEL_FILES)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle("دریافت شد: $name")
+                .setContentText(if (folder != null) "ذخیره در $folder" else "برای باز کردن ضربه بزن")
+                .setContentIntent(view ?: openApp(context))
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .build()
+            NotificationManagerCompat.from(context).notify(name.hashCode() xor location.hashCode(), notification)
+        }
+    }
+
+    /** A device wants to send files and the app is not on screen. */
+    fun incomingRequest(context: Context, id: String, peerName: String, title: String) {
+        runCatching {
+            ensureChannels(context)
+            val notification = NotificationCompat.Builder(context, CHANNEL_REQUESTS)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle("درخواست دریافت")
+                .setContentText("$peerName می‌خواهد بفرستد: $title")
+                .setContentIntent(openApp(context))
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .build()
+            NotificationManagerCompat.from(context).notify(requestId(id), notification)
+        }
+    }
+
+    fun cancelIncomingRequest(context: Context, id: String) {
+        runCatching { NotificationManagerCompat.from(context).cancel(requestId(id)) }
+    }
+
+    private fun requestId(id: String): Int = 0x5200 + (id.hashCode() and 0xFFF)
+}

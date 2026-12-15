@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -22,10 +23,37 @@ class TransferService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private var wifiLock: WifiManager.WifiLock? = null
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         createChannel()
         runCatching { startForeground(NOTIFICATION_ID, buildNotification()) }
+        acquireWifiLock()
         return START_NOT_STICKY
+    }
+
+    /**
+     * Keeps the Wi-Fi radio awake while bytes are moving; without this the
+     * link can sleep as soon as the screen turns off and a long file stalls.
+     */
+    private fun acquireWifiLock() {
+        if (wifiLock?.isHeld == true) return
+        runCatching {
+            val manager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val lock = manager?.createWifiLock(
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+                "ghasedak:transfer"
+            )
+            lock?.setReferenceCounted(false)
+            lock?.acquire()
+            wifiLock = lock
+        }
+    }
+
+    override fun onDestroy() {
+        runCatching { wifiLock?.release() }
+        wifiLock = null
+        super.onDestroy()
     }
 
     private fun createChannel() {

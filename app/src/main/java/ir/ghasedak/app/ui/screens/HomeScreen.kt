@@ -342,7 +342,7 @@ private fun PeerRow(peer: PeerDevice, connected: Boolean, onClick: () -> Unit) {
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    Fmt.fa(peer.name.take(1)),
+                    peer.name.take(1),
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                     color = c.primary
                 )
@@ -350,14 +350,14 @@ private fun PeerRow(peer: PeerDevice, connected: Boolean, onClick: () -> Unit) {
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    Fmt.fa(peer.name),
+                    Fmt.ltr(peer.name),
                     style = MaterialTheme.typography.titleSmall,
                     color = c.text,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    Fmt.fa(peer.ip) + if (peer.trusted) " · مورد اعتماد" else "",
+                    Fmt.ltr(peer.ip) + if (peer.trusted) " · مورد اعتماد" else "",
                     style = MaterialTheme.typography.labelSmall,
                     color = c.muted
                 )

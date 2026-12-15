@@ -33,7 +33,7 @@ sealed class SendResult {
     object Success : SendResult()
     object Declined : SendResult()
     object Unreachable : SendResult()
-    data class Failed(val message: String) : SendResult()
+    data class Failed(val message: String, val retryable: Boolean = true) : SendResult()
 }
 
 class TransferClient(private val core: Core) {
@@ -77,9 +77,9 @@ class TransferClient(private val core: Core) {
 
             if (!ack.ok) {
                 return when (ack.reason) {
-                    "blocked" -> SendResult.Failed("دستگاه شما مسدود شده است")
-                    "pairing" -> SendResult.Failed("دستگاه مقابل اجازهٔ اتصال نداد")
-                    else -> SendResult.Failed("اتصال تأیید نشد")
+                    "blocked" -> SendResult.Failed("دستگاه شما مسدود شده است", retryable = false)
+                    "pairing" -> SendResult.Failed("دستگاه مقابل اجازهٔ اتصال نداد", retryable = false)
+                    else -> SendResult.Failed("اتصال تأیید نشد", retryable = false)
                 }
             }
             if (ack.publicKey.isBlank()) return SendResult.Failed("پاسخ نامعتبر")
@@ -152,17 +152,37 @@ class TransferClient(private val core: Core) {
             // already had, so a resumed transfer is verified end to end too.
             val sha = Crypto.hexOf(digest.digest())
             wire.send(Msg.FILE_END, json.encodeToString(FileEnd.serializer(), FileEnd(file.fileId, sha)))
-            val ack = runCatching { wire.receive() }.getOrNull()
-            if (ack != null && ack.type == Msg.FILE_ACK) {
-                val parsed = runCatching {
-                    json.decodeFromString(FileAck.serializer(), ack.header)
-                }.getOrNull()
-                if (parsed != null && !parsed.ok) {
-                    return SendResult.Failed(parsed.message ?: "دریافت ناقص")
-                }
-            }
+            // Only a positive acknowledgement from the receiver counts as sent.
+            // A dropped connection before this point used to be reported as
+            // success, which left the sender believing the file had arrived.
+            val error = awaitFileAck(wire, file.fileId)
+            if (error != null) return SendResult.Failed(error)
         }
         return SendResult.Success
+    }
+
+    /** Waits for the receiver's FILE_ACK; returns null only when it said ok. */
+    private fun awaitFileAck(wire: Wire, fileId: String): String? {
+        val ack = try {
+            wire.receive()
+        } catch (_: Exception) {
+            return "ارتباط قطع شد"
+        } ?: return "ارتباط پیش از تأیید دریافت قطع شد"
+        if (ack.type != Msg.FILE_ACK) return "پاسخ نامعتبر"
+        val parsed = runCatching {
+            json.decodeFromString(FileAck.serializer(), ack.header)
+        }.getOrNull() ?: return "پاسخ نامعتبر"
+        if (parsed.fileId != fileId) return "پاسخ نامعتبر"
+        if (!parsed.ok) {
+            return when (parsed.message) {
+                "checksum mismatch" -> "در گوشی مقابل فایل خراب شد"
+                "checksum" -> "در گوشی مقابل فایل خراب شد"
+                "storage" -> "گوشی مقابل نتوانست فایل را ذخیره کند"
+                null -> "دریافت ناقص"
+                else -> parsed.message
+            }
+        }
+        return null
     }
 
     private fun sendDelta(
@@ -186,14 +206,9 @@ class TransferClient(private val core: Core) {
             streamChunks(wire, input, file.fileId, 0L, null) { done -> meter.report(file.fileId, done) }
         }
         wire.send(Msg.FILE_END, json.encodeToString(FileEnd.serializer(), FileEnd(file.fileId, null)))
-        val ack = runCatching { wire.receive() }.getOrNull()
+        val error = awaitFileAck(wire, file.fileId)
         runCatching { patch.delete() }
-        if (ack != null && ack.type == Msg.FILE_ACK) {
-            val parsed = runCatching {
-                json.decodeFromString(FileAck.serializer(), ack.header)
-            }.getOrNull()
-            if (parsed != null && !parsed.ok) return SendResult.Failed(parsed.message ?: "دریافت ناقص")
-        }
+        if (error != null) return SendResult.Failed(error)
         return SendResult.Success
     }
 

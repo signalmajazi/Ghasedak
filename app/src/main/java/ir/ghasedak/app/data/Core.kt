@@ -15,6 +15,7 @@ import ir.ghasedak.app.net.Net
 import ir.ghasedak.app.net.TransferServer
 import ir.ghasedak.app.net.WifiDirect
 import ir.ghasedak.app.transfer.TransferEngine
+import ir.ghasedak.app.util.Notify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -543,9 +544,13 @@ class Core(val context: Context) {
         val deferred = CompletableDeferred<Boolean>()
         pendingDecisions[request.id] = deferred
         _requests.value = _requests.value + request
+        // If the app is not on screen the dialog cannot be seen, so say it in
+        // the notification shade as well.
+        Notify.incomingRequest(context, request.id, request.peerName, request.title)
         val result = withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
         pendingDecisions.remove(request.id)
         _requests.value = _requests.value.filterNot { it.id == request.id }
+        Notify.cancelIncomingRequest(context, request.id)
         return result
     }
 

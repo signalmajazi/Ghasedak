@@ -208,7 +208,7 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
                             Spacer(Modifier.width(10.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(
-                                    Fmt.fa(peer.name),
+                                    Fmt.ltr(peer.name),
                                     style = MaterialTheme.typography.titleSmall,
                                     color = c.text,
                                     maxLines = 1,
@@ -258,7 +258,8 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
                 SectionHeader(title = "ذخیره‌سازی", icon = Icons.Rounded.Folder)
                 RowLabel(
                     "مسیر دریافت",
-                    if (settings.saveToMediaStore) "Downloads/Ghasedak" else core.incomingDir().absolutePath
+                    if (settings.saveToMediaStore) "Movies · Music · Pictures · Download / Ghasedak"
+                    else core.incomingDir().absolutePath
                 )
                 DividerLine()
                 SettingRow(
@@ -422,7 +423,7 @@ private fun WifiDirectDialog(core: Core, onDismiss: () -> Unit) {
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(Modifier.width(8.dp))
-                                Text(Fmt.fa(name), style = MaterialTheme.typography.bodySmall, color = c.text)
+                                Text(Fmt.ltr(name), style = MaterialTheme.typography.bodySmall, color = c.text)
                             }
                         }
                     }

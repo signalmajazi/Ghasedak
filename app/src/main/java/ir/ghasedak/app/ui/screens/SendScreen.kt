@@ -353,15 +353,15 @@ private fun PeerChip(peer: PeerDevice, active: Boolean, onClick: () -> Unit) {
         ) {
             if (active) Icon(Icons.Rounded.Check, null, tint = Color.White, modifier = Modifier.size(16.dp))
             else Text(
-                Fmt.fa(peer.name.take(1)),
+                peer.name.take(1),
                 style = MaterialTheme.typography.labelMedium,
                 color = c.muted
             )
         }
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
-            Text(Fmt.fa(peer.name), style = MaterialTheme.typography.titleSmall, color = c.text)
-            Text(Fmt.fa(peer.ip), style = MaterialTheme.typography.labelSmall, color = c.muted)
+            Text(Fmt.ltr(peer.name), style = MaterialTheme.typography.titleSmall, color = c.text)
+            Text(Fmt.ltr(peer.ip), style = MaterialTheme.typography.labelSmall, color = c.muted)
         }
     }
 }

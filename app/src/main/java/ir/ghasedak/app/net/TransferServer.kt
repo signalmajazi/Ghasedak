@@ -24,6 +24,7 @@ import ir.ghasedak.app.data.TransferItem
 import ir.ghasedak.app.data.TransferStatus
 import ir.ghasedak.app.transfer.Delta
 import ir.ghasedak.app.transfer.TransferService
+import ir.ghasedak.app.util.Notify
 import ir.ghasedak.app.util.PublicStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -511,6 +512,11 @@ class TransferServer(private val core: Core) {
                 if (update.isAppUpdate && stored.file != null) {
                     core.offerInstall(stored.file.absolutePath, update.versionCode)
                 }
+            }
+            if (offer.update == null) {
+                // Tell the user it arrived and where it went; silent receives
+                // look like nothing happened.
+                Notify.received(core.context, meta.name, stored.location, meta.mime)
             }
             return Result.success(stored.file ?: receiver.part)
         }

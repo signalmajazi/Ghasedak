@@ -226,7 +226,7 @@ private fun GroupDetail(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    Fmt.fa(peer.name.take(1)),
+                                    peer.name.take(1),
                                     style = MaterialTheme.typography.titleSmall,
                                     color = c.primary
                                 )
@@ -234,13 +234,13 @@ private fun GroupDetail(
                             Spacer(Modifier.width(10.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(
-                                    Fmt.fa(peer.name),
+                                    Fmt.ltr(peer.name),
                                     style = MaterialTheme.typography.titleSmall,
                                     color = c.text,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                Text(Fmt.fa(peer.ip), style = MaterialTheme.typography.labelSmall, color = c.muted)
+                                Text(Fmt.ltr(peer.ip), style = MaterialTheme.typography.labelSmall, color = c.muted)
                             }
                             IconButton(onClick = { core.removeMember(group.id, peer.id) }) {
                                 Icon(Icons.Rounded.Delete, "حذف", tint = c.muted, modifier = Modifier.size(17.dp))
@@ -295,7 +295,7 @@ private fun GroupDetail(
                             ) {
                                 Icon(Icons.Rounded.PersonAdd, null, tint = c.primary, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
-                                Text(Fmt.fa(peer.name), color = c.text)
+                                Text(Fmt.ltr(peer.name), color = c.text)
                             }
                         }
                     }
@@ -360,7 +360,7 @@ private fun CreateGroupDialog(
                             }
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                Fmt.fa(peer.name),
+                                Fmt.ltr(peer.name),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = c.text
                             )

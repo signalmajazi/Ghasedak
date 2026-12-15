@@ -12,6 +12,12 @@ object Fmt {
 
     private val FA_DIGITS = charArrayOf('۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹')
 
+    /**
+     * Keeps a left-to-right value (device model, IP, file name) intact inside
+     * the RTL layout. Without this a name like "SM-A356E" comes out scrambled.
+     */
+    fun ltr(value: String): String = "\u2066" + value + "\u2069"
+
     fun fa(input: String): String {
         val sb = StringBuilder(input.length)
         for (c in input) {
