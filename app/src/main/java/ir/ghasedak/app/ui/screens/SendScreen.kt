@@ -118,7 +118,7 @@ fun SendScreen(
         scope.launch {
             val root = DocumentFile.fromTreeUri(core.context, uri)
             if (root != null) {
-                val files = collectTree(core.context, root)
+                val files = collectTree(core, root)
                 files.forEach { f -> if (selectedFiles.none { it.uri == f.uri }) selectedFiles.add(f) }
             }
             scanning = false
@@ -390,7 +390,7 @@ private fun GroupChip(group: Group, active: Boolean, onClick: () -> Unit) {
     }
 }
 
-private suspend fun collectTree(context: Context, root: DocumentFile): List<OutgoingFile> =
+private suspend fun collectTree(core: Core, root: DocumentFile): List<OutgoingFile> =
     withContext(Dispatchers.IO) {
         val out = mutableListOf<OutgoingFile>()
         var budget = 4000
@@ -404,20 +404,10 @@ private suspend fun collectTree(context: Context, root: DocumentFile): List<Outg
                 if (item.isDirectory) {
                     walk(item, relative)
                 } else {
-                    val size = item.length()
-                    if (size > 0) {
-                        budget--
-                        out.add(
-                            OutgoingFile(
-                                fileId = Crypto.sha256("$relative|$size").take(20),
-                                name = name,
-                                size = size,
-                                mime = item.type ?: "application/octet-stream",
-                                uri = item.uri.toString(),
-                                relativePath = relative
-                            )
-                        )
-                    }
+                    // describe() also handles providers that hide the size.
+                    val described = core.describe(item.uri) ?: return@forEach
+                    budget--
+                    out.add(described.copy(name = name, relativePath = relative))
                 }
             }
         }

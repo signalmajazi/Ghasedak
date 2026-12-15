@@ -106,6 +106,7 @@ private fun AppRoot(core: Core) {
     val requests by core.requests.collectAsStateWithLifecycle()
     val install by core.pendingInstall.collectAsStateWithLifecycle()
     val inbox by core.inbox.collectAsStateWithLifecycle()
+    val pairRequests by core.pairRequests.collectAsStateWithLifecycle()
 
     LaunchedEffect(inbox.firstOrNull()?.id) {
         val message = inbox.firstOrNull()
@@ -236,6 +237,40 @@ private fun AppRoot(core: Core) {
             },
             dismissButton = {
                 TextButton(onClick = { core.answerRequest(request.id, false) }) { Text("رد") }
+            }
+        )
+    }
+
+    val pairing = pairRequests.firstOrNull()
+    if (pairing != null) {
+        AlertDialog(
+            onDismissRequest = { core.answerPairing(pairing.id, false) },
+            title = { Text("درخواست اتصال") },
+            text = {
+                Column {
+                    Text(
+                        Fmt.fa("${pairing.peerName} می‌خواهد به این دستگاه وصل شود."),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        Fmt.fa("اثرانگشت: ${pairing.fingerprint}"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "اگر این دستگاه را نمی‌شناسی، رد کن.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { core.answerPairing(pairing.id, true) }) { Text("اجازه بده") }
+            },
+            dismissButton = {
+                TextButton(onClick = { core.answerPairing(pairing.id, false) }) { Text("رد") }
             }
         )
     }

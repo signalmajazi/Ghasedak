@@ -25,12 +25,22 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.security.KeyPair
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+
+/** Someone on the network asks to be paired; the user decides. */
+data class PairRequest(
+    val id: String,
+    val peerId: String,
+    val peerName: String,
+    val ip: String,
+    val fingerprint: String
+)
 
 /** A pending decision shown to the user when someone wants to send files. */
 data class IncomingRequest(
@@ -117,6 +127,10 @@ class Core(val context: Context) {
     val pendingInstall: StateFlow<InstallOffer?> = _pendingInstall.asStateFlow()
 
     private val pendingDecisions = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val pairDecisions = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+
+    private val _pairRequests = MutableStateFlow<List<PairRequest>>(emptyList())
+    val pairRequests: StateFlow<List<PairRequest>> = _pairRequests.asStateFlow()
     private var persistJob: Job? = null
 
     @Volatile
@@ -218,8 +232,7 @@ class Core(val context: Context) {
                     vc = BuildConfig.VERSION_CODE,
                     hidden = settings.privateMode
                 )
-            },
-            codeProvider = { _code.value }
+            }
         )
         server = TransferServer(this)
         server.start()
@@ -228,11 +241,18 @@ class Core(val context: Context) {
 
         discovery.onPeerAppeared = { peer -> engine.onPeerAvailable(peer) }
         discovery.start(scope)
+        scope.launch { cleanStagedCopies() }
 
         scope.launch {
             discovery.peers.collect { map ->
                 val merged = peers.value.toMutableMap()
-                merged.putAll(map)
+                map.forEach { (id, fresh) ->
+                    val known = merged[id]
+                    merged[id] = if (known == null) fresh else fresh.copy(
+                        trusted = fresh.trusted || known.trusted,
+                        pairToken = known.pairToken.ifBlank { fresh.pairToken }
+                    )
+                }
                 peers.value = merged
             }
         }
@@ -245,7 +265,7 @@ class Core(val context: Context) {
                 val alive = peers.value.filterValues {
                     it.lastSeen > cutoff ||
                         activeSessions.value.containsKey(it.id) ||
-                        (it.trusted && it.lastSeen > keepTrustedUntil)
+                        ((it.trusted || it.pairToken.isNotBlank()) && it.lastSeen > keepTrustedUntil)
                 }
                 if (alive.size != peers.value.size) peers.value = alive
             }
@@ -265,6 +285,20 @@ class Core(val context: Context) {
         runCatching { server.stop() }
         runCatching { engine.stop() }
         persistNow()
+    }
+
+    /** Removes cache copies staged for providers that hide a file's size. */
+    private fun cleanStagedCopies() {
+        runCatching {
+            val cutoff = System.currentTimeMillis() - 60 * 60 * 1000L
+            context.cacheDir.listFiles()?.forEach { file ->
+                if (file.name.startsWith("out-") && file.name.endsWith(".bin") &&
+                    file.lastModified() < cutoff
+                ) {
+                    file.delete()
+                }
+            }
+        }
     }
 
     fun rotateToken() {
@@ -296,6 +330,7 @@ class Core(val context: Context) {
     fun isBlocked(id: String): Boolean = _state.value.blocked.contains(id)
 
     fun trustPeer(id: String, name: String, publicKey: String) {
+        peers.value[id]?.let { if (!it.trusted) peers.value = peers.value + (id to it.copy(trusted = true)) }
         val existing = _state.value.trusted.firstOrNull { it.id == id }
         if (existing != null && Crypto.constantTimeEquals(existing.publicKey, publicKey)) return
         mutateState {
@@ -498,6 +533,25 @@ class Core(val context: Context) {
         pendingDecisions[id]?.complete(accept)
     }
 
+    /**
+     * Asked when a device without a valid token wants to connect. Tapping a
+     * device in the list is enough then; no QR needs to change hands.
+     */
+    suspend fun askPairing(request: PairRequest, timeoutMs: Long = 45_000): Boolean {
+        if (_pairRequests.value.any { it.peerId == request.peerId }) return false
+        val deferred = CompletableDeferred<Boolean>()
+        pairDecisions[request.id] = deferred
+        _pairRequests.value = _pairRequests.value + request
+        val result = withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
+        pairDecisions.remove(request.id)
+        _pairRequests.value = _pairRequests.value.filterNot { it.id == request.id }
+        return result
+    }
+
+    fun answerPairing(id: String, accept: Boolean) {
+        pairDecisions[id]?.complete(accept)
+    }
+
     // ------------------------------------------------------------ transfers
 
     fun upsertTransfer(item: TransferItem, persist: Boolean = false) {
@@ -608,7 +662,7 @@ class Core(val context: Context) {
                 name = name,
                 size = size,
                 mime = mime,
-                uri = if (path == null) uri.toString() else null,
+                uri = uri.toString(),
                 path = path,
                 temporary = path != null
             )
@@ -676,26 +730,45 @@ class Core(val context: Context) {
     fun parseQr(text: String): QrPayload? =
         runCatching { json.decodeFromString(QrPayload.serializer(), text) }.getOrNull()
 
-    /** Finds the device that owns a six digit pairing code and returns it. */
+    /**
+     * Finds the device that owns a six digit pairing code.
+     *
+     * The code is never broadcast: we probe each nearby device over its own
+     * connection and only the one holding that code answers. Someone listening
+     * on the network therefore learns nothing.
+     */
     suspend fun pairByCode(code: String): PeerDevice? {
-        val before = peers.value.keys.toSet()
-        discovery.requestByCode(code)
-        repeat(20) {
+        if (code.length != 6 || code.any { !it.isDigit() }) return null
+        var candidates = peers.value.values.toList()
+        var waited = 0
+        while (candidates.isEmpty() && waited < 2400) {
             delay(200)
-            val found = peers.value.values.firstOrNull { it.id !in before }
-            if (found != null) return found
+            waited += 200
+            candidates = peers.value.values.toList()
         }
-        return null
+        if (candidates.isEmpty()) return null
+        return withContext(Dispatchers.IO) {
+            for (peer in candidates) {
+                if (engine.probe(peer, code)) {
+                    val withToken = peer.copy(pairToken = code)
+                    peers.value = peers.value + (peer.id to withToken)
+                    return@withContext withToken
+                }
+            }
+            null
+        }
     }
 
-    fun peerFromQr(payload: QrPayload): PeerDevice {        val peer = PeerDevice(
+    fun peerFromQr(payload: QrPayload): PeerDevice {
+        val peer = PeerDevice(
             id = payload.id,
             name = payload.name,
             ip = payload.ip,
             port = payload.port,
             versionCode = payload.versionCode,
             fingerprint = payload.fp,
-            lastSeen = System.currentTimeMillis()
+            lastSeen = System.currentTimeMillis(),
+            pairToken = payload.token
         )
         runCatching { discovery.inject(peer) }
         peers.value = peers.value + (peer.id to peer)

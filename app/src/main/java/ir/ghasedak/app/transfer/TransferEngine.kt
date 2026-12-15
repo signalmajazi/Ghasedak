@@ -144,6 +144,9 @@ class TransferEngine(private val core: Core) {
         scope.launch { runJob(job) }
     }
 
+    /** Blocking handshake used to find which device owns a pairing code. */
+    fun probe(peer: PeerDevice, code: String): Boolean = client.probe(peer, code)
+
     fun enqueueText(peer: PeerDevice, text: String) {
         scope.launch {
             val ok = client.sendText(peer, text)
@@ -257,9 +260,6 @@ class TransferEngine(private val core: Core) {
                 markStatus(job.itemIds, TransferStatus.FAILED, e.message ?: "خطا", done = true)
             } finally {
                 endWork()
-                job.files.filter { it.temporary }.forEach { file ->
-                    runCatching { file.path?.let { File(it).delete() } }
-                }
             }
         }
     }

@@ -50,7 +50,9 @@ data class PeerDevice(
     val lastSeen: Long = 0L,
     val trusted: Boolean = false,
     val fingerprint: String = "",
-    val platform: String = "android"
+    val platform: String = "android",
+    /** Secret learned from a scanned QR or a typed pairing code. */
+    val pairToken: String = ""
 )
 
 @Serializable

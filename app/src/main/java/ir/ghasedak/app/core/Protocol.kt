@@ -26,7 +26,9 @@ data class Hello(
     val publicKey: String,
     val versionCode: Int = 0,
     val platform: String = "android",
-    val trusted: Boolean = false
+    val trusted: Boolean = false,
+    /** A code probe: never prompt the user, just say yes or no. */
+    val probe: Boolean = false
 )
 
 @Serializable

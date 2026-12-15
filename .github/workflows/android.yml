@@ -30,12 +30,29 @@ jobs:
         run: chmod +x ./gradlew
 
       - name: Build release APK
+        id: build
+        continue-on-error: true
         run: |
+          set -o pipefail
           ./gradlew :app:assembleRelease --no-daemon --stacktrace \
             -PappVersionCode=${{ github.run_number }} \
-            -PappVersionName=1.0.${{ github.run_number }}
+            -PappVersionName=1.0.${{ github.run_number }} 2>&1 | tee build.log
+
+      - name: Publish build log on failure
+        if: steps.build.outcome == 'failure'
+        run: |
+          mkdir -p ci
+          tail -c 120000 build.log > ci/build-error.txt
+          git config user.name "ghasedak-ci"
+          git config user.email "ci@ghasedak.local"
+          git checkout -B ci-log
+          git add -f ci/build-error.txt
+          git commit -m "CI: compile log for ${{ github.sha }}"
+          git push -f origin ci-log
+          exit 1
 
       - name: Collect APK
+        if: steps.build.outcome == 'success'
         run: |
           mkdir -p out
           cp app/build/outputs/apk/release/app-release.apk \
@@ -43,6 +60,7 @@ jobs:
           ls -lh out
 
       - name: Upload artifact
+        if: steps.build.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: ghasedak-apk-${{ github.run_number }}
@@ -50,6 +68,7 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub release
+        if: steps.build.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

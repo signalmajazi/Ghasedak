@@ -146,7 +146,8 @@ class Wire(input: InputStream, output: OutputStream, private var box: CryptoBox?
             body = readBuf
             bodyLen = len
         } else {
-            body = ensureBody(len)
+            ensureBody(len)
+            body = bodyBuf
             bodyLen = try {
                 active.openInto(readBuf, 0, len, body)
             } catch (e: Exception) {

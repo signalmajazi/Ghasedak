@@ -18,6 +18,7 @@ import ir.ghasedak.app.core.Wire
 import ir.ghasedak.app.data.Core
 import ir.ghasedak.app.data.Direction
 import ir.ghasedak.app.data.IncomingRequest
+import ir.ghasedak.app.data.PairRequest
 import ir.ghasedak.app.data.PeerDevice
 import ir.ghasedak.app.data.TransferItem
 import ir.ghasedak.app.data.TransferStatus
@@ -163,8 +164,25 @@ class TransferServer(private val core: Core) {
             }
 
             val trusted = core.isTrusted(hello.id, hello.publicKey)
-            if (!trusted) {
-                if (!core.tokenMatches(hello.token)) {
+            if (!trusted && !core.tokenMatches(hello.token)) {
+                if (hello.probe) {
+                    // A code probe: answer quietly instead of bothering the user.
+                    noteFailure(address)
+                    replyHello(wire, HelloAck(ok = false, reason = "pairing"))
+                    return
+                }
+                // Ask the user instead of refusing outright: tapping a device
+                // in the nearby list is enough to pair.
+                val approved = core.askPairing(
+                    PairRequest(
+                        id = UUID.randomUUID().toString().take(8),
+                        peerId = hello.id,
+                        peerName = hello.name,
+                        ip = address,
+                        fingerprint = Crypto.fingerprint(hello.publicKey)
+                    )
+                )
+                if (!approved) {
                     noteFailure(address)
                     replyHello(wire, HelloAck(ok = false, reason = "pairing"))
                     return

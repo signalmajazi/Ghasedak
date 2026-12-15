@@ -97,8 +97,8 @@ object Crypto {
         return out
     }
 
-    /** IV length plus the 128 bit GCM tag. */
-    const val OVERHEAD = IV_LEN + GCM_TAG_BITS / 8
+    /** 12 byte IV plus the 16 byte GCM tag. */
+    const val OVERHEAD = 12 + 16
 
     fun seal(key: SecretKey, plain: ByteArray): ByteArray {
         val out = ByteArray(plain.size + OVERHEAD)

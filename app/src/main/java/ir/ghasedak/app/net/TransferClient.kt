@@ -64,7 +64,7 @@ class TransferClient(private val core: Core) {
             val hello = Hello(
                 id = core.deviceId,
                 name = core.deviceName,
-                token = core.token.value,
+                token = peer.pairToken.ifBlank { core.token.value },
                 publicKey = core.publicKeyB64,
                 versionCode = BuildConfig.VERSION_CODE
             )
@@ -78,11 +78,14 @@ class TransferClient(private val core: Core) {
             if (!ack.ok) {
                 return when (ack.reason) {
                     "blocked" -> SendResult.Failed("دستگاه شما مسدود شده است")
-                    "pairing" -> SendResult.Failed("برای اتصال، بارکد دستگاه مقابل را اسکن کن")
+                    "pairing" -> SendResult.Failed("دستگاه مقابل اجازهٔ اتصال نداد")
                     else -> SendResult.Failed("اتصال تأیید نشد")
                 }
             }
             if (ack.publicKey.isBlank()) return SendResult.Failed("پاسخ نامعتبر")
+            // The peer accepted us, so it is safe to remember it for the
+            // return direction too.
+            core.trustPeer(ack.id, ack.name, ack.publicKey)
 
             val peerPublic = Crypto.decodePublic(ack.publicKey)
             val salt = Crypto.sha256(
@@ -215,6 +218,45 @@ class TransferClient(private val core: Core) {
         }
     }
 
+    /**
+     * Blocking handshake that only asks "is this token accepted?".
+     * The peer answers quietly, so probing every nearby device does not
+     * bother anyone with a pairing prompt.
+     */
+    fun probe(peer: PeerDevice, token: String): Boolean {
+        var socket: Socket? = null
+        var wire: Wire? = null
+        try {
+            if (peer.ip.isBlank() || peer.port <= 0) return false
+            val s = Socket()
+            s.connect(InetSocketAddress(peer.ip, peer.port), PROBE_TIMEOUT_MS)
+            socket = s
+            wire = Wire(s.getInputStream(), s.getOutputStream())
+            val hello = Hello(
+                id = core.deviceId,
+                name = core.deviceName,
+                token = token,
+                publicKey = core.publicKeyB64,
+                versionCode = BuildConfig.VERSION_CODE,
+                probe = true
+            )
+            wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
+            val ackRaw = wire.readRaw() ?: return false
+            if (ackRaw.size > MAX_ACK_BYTES) return false
+            val ack = runCatching {
+                json.decodeFromString(HelloAck.serializer(), String(ackRaw, Charsets.UTF_8))
+            }.getOrNull() ?: return false
+            if (!ack.ok || ack.publicKey.isBlank()) return false
+            core.trustPeer(ack.id, ack.name, ack.publicKey)
+            return true
+        } catch (_: Exception) {
+            return false
+        } finally {
+            runCatching { wire?.close() }
+            runCatching { socket?.close() }
+        }
+    }
+
     fun sendText(peer: PeerDevice, text: String): Boolean {
         var socket: Socket? = null
         var wire: Wire? = null
@@ -227,7 +269,7 @@ class TransferClient(private val core: Core) {
             val hello = Hello(
                 id = core.deviceId,
                 name = core.deviceName,
-                token = core.token.value,
+                token = peer.pairToken.ifBlank { core.token.value },
                 publicKey = core.publicKeyB64,
                 versionCode = BuildConfig.VERSION_CODE
             )
@@ -236,6 +278,7 @@ class TransferClient(private val core: Core) {
             if (ackRaw.size > MAX_ACK_BYTES) return false
             val ack = json.decodeFromString(HelloAck.serializer(), String(ackRaw, Charsets.UTF_8))
             if (!ack.ok || ack.publicKey.isBlank()) return false
+            core.trustPeer(ack.id, ack.name, ack.publicKey)
             val salt = Crypto.sha256(listOf(core.deviceId, ack.id).sorted().joinToString("|"))
                 .toByteArray(Charsets.UTF_8)
             val key = Crypto.deriveKey(core.keyPair.private, Crypto.decodePublic(ack.publicKey), salt)
@@ -257,7 +300,8 @@ class TransferClient(private val core: Core) {
 
     private fun openSource(file: OutgoingFile): InputStream? {
         return runCatching {
-            if (file.uri != null) core.context.contentResolver.openInputStream(Uri.parse(file.uri))
+            if (file.temporary && file.path != null) FileInputStream(File(file.path))
+            else if (file.uri != null) core.context.contentResolver.openInputStream(Uri.parse(file.uri))
             else file.path?.let { FileInputStream(File(it)) }
         }.getOrNull()
     }
@@ -290,10 +334,12 @@ class TransferClient(private val core: Core) {
     ) {
         private var lastAt = 0L
         private var lastBytes = 0L
+        private var lastEmit = 0L
         private var speed = 0L
 
         fun start(from: Long) {
             lastAt = System.currentTimeMillis()
+            lastEmit = lastAt
             lastBytes = from
         }
 
@@ -306,12 +352,17 @@ class TransferClient(private val core: Core) {
                 lastAt = now
                 lastBytes = done
             }
+            // One UI update per ~120 ms is plenty; a chunk per update would
+            // rebuild the transfer list dozens of times a second.
+            if (now - lastEmit < 120 && done < total) return
+            lastEmit = now
             sink(fileId, done.coerceAtMost(if (total > 0) total else done), speed)
         }
     }
 
     companion object {
         private const val CONNECT_TIMEOUT_MS = 6000
+        private const val PROBE_TIMEOUT_MS = 2500
         private const val READ_TIMEOUT_MS = 120_000
         private const val MAX_ACK_BYTES = 64 * 1024
     }

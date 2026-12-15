@@ -39,7 +39,6 @@ class Discovery(
     private val context: Context,
     private val localId: String,
     private val packetProvider: () -> DiscoveryPacket,
-    private val codeProvider: () -> String = { "" },
     private val port: Int = DISCOVERY_PORT
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -100,21 +99,6 @@ class Discovery(
     }
 
     private fun handlePacket(text: String, ip: String) {
-        if (text.startsWith(CODE_PREFIX)) {
-            val wanted = text.removePrefix(CODE_PREFIX).trim()
-            if (wanted.isNotEmpty() && wanted == codeProvider()) {
-                // Answer directly to the asker so the pairing code alone is enough.
-                val s = socket ?: return
-                val payload = runCatching {
-                    json.encodeToString(DiscoveryPacket.serializer(), packetProvider())
-                        .toByteArray(Charsets.UTF_8)
-                }.getOrNull() ?: return
-                runCatching {
-                    s.send(DatagramPacket(payload, payload.size, java.net.InetAddress.getByName(ip), port))
-                }
-            }
-            return
-        }
         val pkt = runCatching { json.decodeFromString(DiscoveryPacket.serializer(), text) }.getOrNull() ?: return
         if (pkt.id == localId) return
         if (pkt.hidden) return
@@ -163,15 +147,6 @@ class Discovery(
         _peers.value = map
     }
 
-    /** Ask the whole network "who owns this pairing code?" */
-    fun requestByCode(code: String) {
-        val s = socket ?: return
-        val payload = (CODE_PREFIX + code).toByteArray(Charsets.UTF_8)
-        for (target in Net.broadcastTargets()) {
-            runCatching { s.send(DatagramPacket(payload, payload.size, target, port)) }
-        }
-    }
-
     fun stop() {
         receiveJob?.cancel()
         announceJob?.cancel()
@@ -186,6 +161,5 @@ class Discovery(
 
     companion object {
         const val DISCOVERY_PORT = 8788
-        private const val CODE_PREFIX = "GHASEDAK-CODE:"
     }
 }
