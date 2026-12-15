@@ -1,5 +1,8 @@
 package ir.ghasedak.app.ui.screens
 
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -21,6 +24,7 @@ import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -44,9 +48,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ir.ghasedak.app.core.Fmt
 import ir.ghasedak.app.core.Qr
 import ir.ghasedak.app.data.Core
+import ir.ghasedak.app.net.Net
 import ir.ghasedak.app.net.WifiDirect
 import ir.ghasedak.app.ui.components.GCard
 import ir.ghasedak.app.ui.theme.LocalG
+import kotlinx.coroutines.delay
 
 @Composable
 fun QrScreen(core: Core, onBack: () -> Unit) {
@@ -57,17 +63,45 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
     var nonce by remember { mutableStateOf(0) }
     val wd by core.wifiDirect.state.collectAsStateWithLifecycle()
     val lastLink by core.lastLink.collectAsStateWithLifecycle()
+    var wifiOn by remember { mutableStateOf(Net.wifiEnabled(core.context)) }
+    var p2pGranted by remember { mutableStateOf(WifiDirect.hasPermission(core.context)) }
+
+    val p2pLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { ok ->
+        p2pGranted = ok
+        if (ok) core.prepareDirectLink()
+    }
 
     // The token is renewed from one button only (here or on the connect
     // screen), so the code stays valid while the user walks between screens.
 
+    // Wi-Fi (and the nearby-devices permission) may be turned on while this
+    // screen is open; keep checking so the direct group is opened the moment
+    // the phone is ready, and the QR code updates by itself.
+    LaunchedEffect(Unit) {
+        while (true) {
+            wifiOn = Net.wifiEnabled(core.context)
+            p2pGranted = WifiDirect.hasPermission(core.context)
+            delay(500)
+        }
+    }
+
     // Be ready to be joined straight away: open a Wi-Fi Direct group so the
     // scanner can connect even when there is no router or internet.
-    LaunchedEffect(Unit) { core.prepareDirectLink() }
+    LaunchedEffect(wifiOn, wd.supported, wd.groupFormed, p2pGranted) {
+        if (wifiOn && wd.supported && p2pGranted && !wd.groupFormed) {
+            core.prepareDirectLink()
+            delay(1500)
+            // The P2P service sometimes drops the "group formed" broadcast;
+            // a second look at the connection info covers that.
+            core.wifiDirect.refreshGroup()
+        }
+    }
 
     val payloadText = remember(
         token, nonce, state.settings.deviceName, state.settings.privateMode,
-        wd.selfAddress, wd.groupFormed, wd.groupOwner, wd.ownerIp
+        wd.selfAddress, wd.groupFormed, wd.groupOwner, wd.ownerIp, wifiOn
     ) {
         core.json.encodeToString(
             ir.ghasedak.app.core.QrPayload.serializer(),
@@ -78,7 +112,6 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
         Qr.encode(payloadText, 720)
     }
     val directReady = wd.supported && wd.groupFormed && wd.groupOwner
-    val canDirect = wd.supported && WifiDirect.hasPermission(core.context)
     val link = lastLink
     val linkedRecently = link != null && link.incoming &&
         System.currentTimeMillis() - link.at < 120_000
@@ -121,6 +154,72 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
                 Spacer(Modifier.height(12.dp))
             }
 
+            if (!wifiOn) {
+                GCard(padding = 14.dp) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Rounded.Wifi, null, tint = c.error,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(Modifier.size(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "وای‌فای خاموش است",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = c.text
+                            )
+                            Text(
+                                "برای اینکه گوشی مقابل بتواند این بارکد را اسکن کند و وصل شود، وای‌فای را روشن کن. به‌محض روشن شدن، بارکد خودش آماده می‌شود.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = c.muted
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(c.primary)
+                            .clickable { Net.openWifiPanel(core.context) }
+                            .padding(vertical = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            "روشن کردن وای‌فای",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = c.onPrimary
+                        )
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+            } else if (wd.supported && !p2pGranted) {
+                GCard(padding = 14.dp) {
+                    Text(
+                        "برای اتصال بدون مودم (وای‌فای دایرکت) اجازهٔ «دستگاه‌های نزدیک» لازم است.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.muted
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(c.primary)
+                            .clickable { p2pLauncher.launch(WifiDirect.requiredPermission()) }
+                            .padding(vertical = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            "اجازه دادن",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = c.onPrimary
+                        )
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+            }
+
             GCard(padding = 22.dp) {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Image(
@@ -140,15 +239,29 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
                 Spacer(Modifier.height(4.dp))
                 Text(
                     when {
+                        !wifiOn -> "برای اتصال، وای‌فای را روشن کن"
+                        wd.supported && !p2pGranted -> "این بارکد را دستگاه مقابل اسکن کند · برای اتصال بدون مودم اجازهٔ «دستگاه‌های نزدیک» را بده"
                         directReady -> "آماده برای اتصال مستقیم (بدون مودم) · دستگاه مقابل بارکد را اسکن کند"
-                        canDirect -> "این بارکد را دستگاه مقابل اسکن کند"
-                        else -> "این بارکد را دستگاه مقابل اسکن کند · برای اتصال بدون وای‌فای، اجازهٔ «دستگاه‌های نزدیک» را بده"
+                        wd.supported -> "در حال آماده‌سازی اتصال مستقیم… چند لحظه صبر کن و بعد اسکن کن"
+                        else -> "این بارکد را دستگاه مقابل اسکن کند"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = c.muted,
                     modifier = Modifier.fillMaxWidth(),
                     textAlign = TextAlign.Center
                 )
+                if (wifiOn && wd.supported && p2pGranted && !directReady) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "تلاش دوباره",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = c.primary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { core.prepareDirectLink() }
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
             }
 
             Spacer(Modifier.height(14.dp))

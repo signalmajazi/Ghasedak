@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pInfo
@@ -63,6 +64,11 @@ class WifiDirect(context: Context) {
     private var receiver: BroadcastReceiver? = null
     private val handler = Handler(Looper.getMainLooper())
 
+    /** createGroup attempts left; reset whenever Wi-Fi or the group changes. */
+    private var groupAttempts = 0
+    private var groupAttemptAt = 0L
+    private var groupRetry: Runnable? = null
+
     private val _state = MutableStateFlow(WifiDirectState(supported = manager != null))
     val state: StateFlow<WifiDirectState> = _state.asStateFlow()
 
@@ -79,6 +85,9 @@ class WifiDirect(context: Context) {
 
     fun start() {
         if (receiver != null) return
+        val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val wifiOn = runCatching { wm?.isWifiEnabled == true }.getOrDefault(false)
+        _state.value = _state.value.copy(enabled = wifiOn)
         val r = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 runCatching { handleBroadcast(intent) }
@@ -90,6 +99,7 @@ class WifiDirect(context: Context) {
             addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
             addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
             addAction(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION)
+            addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
         }
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -103,6 +113,19 @@ class WifiDirect(context: Context) {
 
     private fun handleBroadcast(intent: Intent?) {
         when (intent?.action) {
+            WifiManager.WIFI_STATE_CHANGED_ACTION -> {
+                val state = intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, -1)
+                val on = state == WifiManager.WIFI_STATE_ENABLED
+                _state.value = _state.value.copy(
+                    enabled = on,
+                    message = if (!on) "وای‌فای خاموش است" else _state.value.message
+                )
+                if (on) {
+                    groupAttempts = 0
+                    requestInfo()
+                    requestPeers()
+                }
+            }
             WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
                 val enabled = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1) ==
                     WifiP2pManager.WIFI_P2P_STATE_ENABLED
@@ -111,6 +134,7 @@ class WifiDirect(context: Context) {
                     message = if (!enabled) "وای‌فای خاموش است" else _state.value.message
                 )
                 if (enabled) {
+                    groupAttempts = 0
                     requestInfo()
                     requestPeers()
                 }
@@ -156,12 +180,19 @@ class WifiDirect(context: Context) {
         )
     }
 
+    /** Re-reads the group state (the P2P service sometimes drops a broadcast). */
+    fun refreshGroup() {
+        if (!hasPermission(appContext)) return
+        requestInfo()
+    }
+
     fun setMessage(text: String?) {
         _state.value = _state.value.copy(message = text)
     }
 
     fun refresh() {
         if (!hasPermission()) return
+        requestDeviceInfo()
         requestInfo()
         requestPeers()
     }
@@ -175,18 +206,58 @@ class WifiDirect(context: Context) {
      */
     fun ensureGroup() {
         val st = _state.value
-        if (!st.supported || !st.enabled || st.groupFormed) return
+        if (!st.supported || st.groupFormed) return
+        if (!Net.wifiEnabled(appContext)) {
+            _state.value = st.copy(enabled = false, message = "وای‌فای خاموش است")
+            return
+        }
         if (!hasPermission(appContext)) return
+        // A createGroup that is already running must not be stacked up.
+        if (System.currentTimeMillis() - groupAttemptAt < 1200 && groupAttemptAt > 0) return
+        groupAttemptAt = System.currentTimeMillis()
+        groupAttempts = 0
         createGroup()
+    }
+
+    /** Tries a few times because the P2P service is often BUSY right after launch. */
+    private fun scheduleGroupRetry() {
+        groupRetry?.let { handler.removeCallbacks(it) }
+        if (groupAttempts >= 3) return
+        val run = Runnable {
+            if (!_state.value.groupFormed && Net.wifiEnabled(appContext)) createGroup()
+        }
+        groupRetry = run
+        handler.postDelayed(run, 1500)
     }
 
     fun requestInfo() {
         val m = manager ?: return
         val c = channel ?: return
         if (!hasPermission(appContext)) return
+        requestDeviceInfo()
         runCatching {
             m.requestConnectionInfo(c) { info: WifiP2pInfo? ->
                 applyInfo(info)
+            }
+        }
+    }
+
+    /**
+     * The "this device changed" broadcast is easy to miss when the permission
+     * is granted after Wi-Fi was already on, which would leave the QR code
+     * without a direct address. Asking for the device info explicitly fills
+     * it in every time.
+     */
+    private fun requestDeviceInfo() {
+        val m = manager ?: return
+        val c = channel ?: return
+        if (!hasPermission(appContext)) return
+        runCatching {
+            m.requestDeviceInfo(c) { device: WifiP2pDevice? ->
+                val address = device?.deviceAddress?.takeIf { it.isNotBlank() }
+                if (address != null && address != _state.value.selfAddress) {
+                    _state.value = _state.value.copy(selfAddress = address)
+                }
             }
         }
     }
@@ -211,6 +282,8 @@ class WifiDirect(context: Context) {
         val selfIp = Net.p2pIpv4()
         val ownerIp = info?.groupOwnerAddress?.hostAddress
         val owner = info?.isGroupOwner == true
+        groupAttempts = 0
+        groupRetry?.let { handler.removeCallbacks(it) }
         _state.value = _state.value.copy(
             groupFormed = true,
             groupOwner = owner,
@@ -219,6 +292,7 @@ class WifiDirect(context: Context) {
             message = if (owner) "این گوشی میزبان گروه است" else "به میزبان وصل شد"
         )
         if (!previousFormed) {
+            requestDeviceInfo()
             onGroupFormed?.invoke(info!!, selfIp)
         }
     }
@@ -270,19 +344,28 @@ class WifiDirect(context: Context) {
     fun createGroup() {
         val m = manager ?: return
         val c = channel ?: return
+        if (!Net.wifiEnabled(appContext)) {
+            _state.value = _state.value.copy(enabled = false, message = "وای‌فای خاموش است")
+            return
+        }
         if (!hasPermission(appContext)) {
             _state.value = _state.value.copy(message = "اجازهٔ «دستگاه‌های نزدیک» لازم است")
             return
         }
+        groupAttempts += 1
         runCatching {
             m.createGroup(c, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
+                    groupAttempts = 0
                     _state.value = _state.value.copy(message = "گروه ساخته شد؛ گوشی مقابل را جست‌وجو کن")
-                    handler.postDelayed({ requestInfo() }, 1200)
+                    handler.postDelayed({ requestInfo() }, 800)
                 }
 
                 override fun onFailure(reason: Int) {
                     _state.value = _state.value.copy(message = failureText(reason))
+                    if (reason == WifiP2pManager.BUSY || reason == WifiP2pManager.ERROR) {
+                        scheduleGroupRetry()
+                    }
                 }
             })
         }
@@ -324,18 +407,37 @@ class WifiDirect(context: Context) {
         }
     }
 
-    fun connect(address: String) {
-        val m = manager ?: return
-        val c = channel ?: return
-        if (address.isBlank()) return
+    /**
+     * Joins a Wi-Fi Direct group by the owner's P2P address (from a scanned
+     * QR). A failed start is retried twice because the P2P service may still
+     * be finishing its previous state, and the result is reported through
+     * [onResult] so the caller never waits blindly for 30 seconds.
+     */
+    fun connect(address: String, onResult: (Boolean) -> Unit = {}) {
+        connectInternal(address, 1, onResult)
+    }
+
+    private fun connectInternal(address: String, attempt: Int, onResult: (Boolean) -> Unit) {
+        val m = manager ?: run { onResult(false); return }
+        val c = channel ?: run { onResult(false); return }
+        if (address.isBlank()) { onResult(false); return }
+        if (!Net.wifiEnabled(appContext)) {
+            _state.value = _state.value.copy(enabled = false, message = "وای‌فای خاموش است")
+            onResult(false)
+            return
+        }
         if (!hasPermission(appContext)) {
             _state.value = _state.value.copy(message = "اجازهٔ «دستگاه‌های نزدیک» لازم است")
+            onResult(false)
             return
         }
         runCatching {
             val config = WifiP2pConfig().apply {
                 deviceAddress = address
                 wps.setup = WpsInfo.PBC
+                // The phone that showed the QR code owns the group (192.168.49.1);
+                // this phone joins as a client.
+                groupOwnerIntent = 0
             }
             m.connect(c, config, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
@@ -343,9 +445,17 @@ class WifiDirect(context: Context) {
                 }
 
                 override fun onFailure(reason: Int) {
-                    _state.value = _state.value.copy(message = failureText(reason))
+                    if (attempt < 2 && reason != WifiP2pManager.P2P_UNSUPPORTED) {
+                        handler.postDelayed({ connectInternal(address, attempt + 1, onResult) }, 1200)
+                    } else {
+                        _state.value = _state.value.copy(message = failureText(reason))
+                        onResult(false)
+                    }
                 }
             })
+        }.onFailure {
+            _state.value = _state.value.copy(message = "خطای داخلی وای‌فای")
+            onResult(false)
         }
     }
 

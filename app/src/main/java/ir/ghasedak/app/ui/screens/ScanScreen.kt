@@ -2,6 +2,7 @@ package ir.ghasedak.app.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -79,6 +80,7 @@ import ir.ghasedak.app.core.Fmt
 import ir.ghasedak.app.core.QrPayload
 import ir.ghasedak.app.data.Core
 import ir.ghasedak.app.data.PeerDevice
+import ir.ghasedak.app.data.QrConnectResult
 import ir.ghasedak.app.net.Net
 import ir.ghasedak.app.net.WifiDirect
 import ir.ghasedak.app.ui.components.GCard
@@ -112,11 +114,15 @@ fun ScanScreen(
                 PackageManager.PERMISSION_GRANTED
         )
     }
-    var handled by remember { mutableStateOf(false) }
+    var queued by remember { mutableStateOf<QrPayload?>(null) }
     var connectingTo by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var code by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
+    var wifiOn by remember { mutableStateOf(Net.wifiEnabled(context)) }
+    var p2pGranted by remember { mutableStateOf(WifiDirect.hasPermission(context)) }
+    var cooldownId by remember { mutableStateOf("") }
+    var cooldownUntil by remember { mutableStateOf(0L) }
 
     val myCode by core.pairingCode.collectAsStateWithLifecycle()
     val peers by core.peers.collectAsStateWithLifecycle()
@@ -125,9 +131,65 @@ fun ScanScreen(
         ActivityResultContracts.RequestPermission()
     ) { result -> granted = result }
 
+    val p2pLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { ok ->
+        p2pGranted = ok
+        if (!ok) {
+            queued = null
+            message = "اجازهٔ «دستگاه‌های نزدیک» داده نشد؛ اگر هر دو گوشی به یک وای‌فای وصل باشند، اتصال بدون این اجازه هم کار می‌کند."
+        }
+    }
+
     LaunchedEffect(Unit) {
         core.rotateToken()
         if (!granted) permissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    // Wi-Fi can be switched on from the quick panel; keep checking so the
+    // pending connection continues on its own the moment it turns on.
+    LaunchedEffect(Unit) {
+        while (true) {
+            wifiOn = Net.wifiEnabled(context)
+            p2pGranted = WifiDirect.hasPermission(context)
+            delay(500)
+        }
+    }
+
+    LaunchedEffect(queued, wifiOn, p2pGranted) {
+        val payload = queued ?: return@LaunchedEffect
+        if (!wifiOn) return@LaunchedEffect
+        connectingTo = payload.name.ifBlank { "دستگاه مقابل" }
+        message = null
+        val result = try {
+            core.connectFromQr(payload)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            QrConnectResult.Failed("اتصال به دستگاه مقابل برقرار نشد. دوباره اسکن کن.")
+        }
+        if (queued !== payload) return@LaunchedEffect
+        connectingTo = null
+        when (result) {
+            is QrConnectResult.Connected -> {
+                queued = null
+                cooldownId = ""
+                onPaired(result.peer)
+            }
+            QrConnectResult.NeedWifi -> Unit
+            QrConnectResult.NeedPermission -> {
+                // Shared Wi-Fi did not work and the direct link needs the
+                // nearby-devices permission; ask and keep the code pending so
+                // the connection resumes on its own once it is granted.
+                p2pLauncher.launch(WifiDirect.requiredPermission())
+            }
+            is QrConnectResult.Failed -> {
+                queued = null
+                message = result.message
+                cooldownId = payload.id
+                cooldownUntil = SystemClock.elapsedRealtime() + 4000
+            }
+        }
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -185,20 +247,11 @@ fun ScanScreen(
                     onRequestPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
                     onError = { message = it },
                     onPayload = { payload ->
-                        if (!handled) {
-                            handled = true
+                        val now = SystemClock.elapsedRealtime()
+                        val cooling = payload.id == cooldownId && now < cooldownUntil
+                        if (queued == null && !cooling) {
                             message = null
-                            connectingTo = payload.name.ifBlank { "دستگاه مقابل" }
-                            scope.launch {
-                                val connected = core.connectFromQr(payload)
-                                connectingTo = null
-                                if (connected != null) {
-                                    onPaired(connected)
-                                } else {
-                                    handled = false
-                                    message = "اتصال به دستگاه مقابل برقرار نشد. وای‌فای هر دو گوشی روشن باشد، برنامهٔ قاصدک روی گوشی مقابل باز باشد و دوباره بارکد را بگیر."
-                                }
-                            }
+                            queued = payload
                         }
                     }
                 )
@@ -254,17 +307,54 @@ fun ScanScreen(
     }
 
     val connecting = connectingTo
-    if (connecting != null) {
-        AlertDialog(
+    val waiting = queued
+    when {
+        connecting != null -> AlertDialog(
             onDismissRequest = { },
             title = { Text("در حال اتصال…") },
             text = {
+                Column {
+                    Text(
+                        Fmt.fa("اتصال به «$connecting» برقرار می‌شود. چند لحظه صبر کن…"),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "اگر وای‌فای مشترکی نباشد، از طریق وای‌فای دایرکت به گوشی مقابل وصل می‌شوم. وای‌فای هر دو گوشی باید روشن باشد.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.muted
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    waiting?.let {
+                        cooldownId = it.id
+                        cooldownUntil = SystemClock.elapsedRealtime() + 2500
+                    }
+                    queued = null
+                    connectingTo = null
+                    message = "اتصال لغو شد."
+                }) { Text("انصراف") }
+            }
+        )
+        waiting != null && !wifiOn -> AlertDialog(
+            onDismissRequest = { queued = null },
+            title = { Text("وای‌فای خاموش است") },
+            text = {
                 Text(
-                    Fmt.fa("اتصال به «$connecting» برقرار می‌شود. چند لحظه صبر کن…"),
-                    style = MaterialTheme.typography.bodyMedium
+                    "برای اتصال به گوشی مقابل، وای‌فای باید روی هر دو گوشی روشن باشد. " +
+                        "وای‌فای را روشن کن؛ اتصال خودکار ادامه پیدا می‌کند."
                 )
             },
-            confirmButton = { }
+            confirmButton = {
+                TextButton(onClick = { Net.openWifiPanel(context) }) {
+                    Text("روشن کردن وای‌فای")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { queued = null }) { Text("انصراف") }
+            }
         )
     }
 }

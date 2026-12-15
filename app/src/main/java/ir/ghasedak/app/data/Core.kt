@@ -22,6 +22,7 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -44,6 +45,14 @@ data class LinkEvent(
     val incoming: Boolean,
     val at: Long = System.currentTimeMillis()
 )
+
+/** Outcome of a QR scan, so the screen can react (ask for Wi-Fi, ask for permission…). */
+sealed class QrConnectResult {
+    data class Connected(val peer: PeerDevice) : QrConnectResult()
+    object NeedWifi : QrConnectResult()
+    object NeedPermission : QrConnectResult()
+    data class Failed(val message: String) : QrConnectResult()
+}
 
 /** Someone on the network asks to be paired; the user decides. */
 data class PairRequest(
@@ -79,7 +88,7 @@ class Core(val context: Context) {
         private const val TOKEN_TTL_MS = 10 * 60 * 1000L
         private const val TOKEN_ROTATE_MS = 5 * 60 * 1000L
         private const val P2P_OWNER_IP = "192.168.49.1"
-        private const val P2P_LINK_TIMEOUT_MS = 30_000L
+        private const val P2P_LINK_TIMEOUT_MS = 15_000L
         private const val CONNECTED_KEEP_MS = 15 * 60 * 1000L
 
         @Volatile
@@ -319,6 +328,9 @@ class Core(val context: Context) {
                 }
                 wifiDirect.onGroupLost = {
                     wifiDirect.setMessage(null)
+                    val link = pendingP2pLink
+                    pendingP2pLink = null
+                    link?.complete(null)
                 }
             }
         }
@@ -988,7 +1000,10 @@ class Core(val context: Context) {
      */
     fun prepareDirectLink() {
         runCatching {
-            if (WifiDirect.hasPermission(context)) wifiDirect.ensureGroup()
+            if (WifiDirect.hasPermission(context)) {
+                wifiDirect.refreshGroup()
+                wifiDirect.ensureGroup()
+            }
         }
     }
 
@@ -997,9 +1012,13 @@ class Core(val context: Context) {
      * 1) try the addresses in the code directly (same Wi-Fi / hotspot);
      * 2) if that fails, join the Wi-Fi Direct group the other phone opened
      *    and register with it over that link.
-     * Returns the connected peer (address and port verified) or null.
+     *
+     * Wi-Fi being off is reported straight away instead of waiting for a
+     * timeout, so the screen can ask the user to turn it on and then continue
+     * by itself. Returns the connected peer (address and port verified).
      */
-    suspend fun connectFromQr(payload: QrPayload): PeerDevice? {
+    suspend fun connectFromQr(payload: QrPayload): QrConnectResult {
+        if (!Net.wifiEnabled(context)) return QrConnectResult.NeedWifi
         val peer = peerFromQr(payload)
         // 1) Shared Wi-Fi network.
         val direct = withContext(Dispatchers.IO) {
@@ -1007,31 +1026,57 @@ class Core(val context: Context) {
         }
         if (direct != null) {
             markLinked(direct)
-            return direct
+            return QrConnectResult.Connected(direct)
         }
         // 2) No shared network: join the other phone's Wi-Fi Direct group.
         val p2pAddress = payload.p2p
-        if (p2pAddress.isNotBlank() &&
-            WifiDirect.hasPermission(context) &&
-            wifiDirect.state.value.supported
-        ) {
-            val link = CompletableDeferred<PeerDevice?>()
-            pendingP2pLink = link
-            pendingP2pToken = payload.token
-            withContext(Dispatchers.Main) {
-                runCatching { wifiDirect.connect(p2pAddress) }
-            }
-            val result = withTimeoutOrNull(P2P_LINK_TIMEOUT_MS) { link.await() }
-            if (pendingP2pLink === link) pendingP2pLink = null
-            if (result != null) {
-                markLinked(result)
-                return result
-            }
-            withContext(Dispatchers.Main) {
-                runCatching { wifiDirect.cancelConnect() }
+        if (p2pAddress.isBlank()) {
+            return QrConnectResult.Failed(
+                "گوشی مقابل هنوز آمادهٔ اتصال مستقیم نشده. صفحهٔ «بارکد من» را روی آن باز کن، " +
+                    "چند لحظه صبر کن تا وای‌فای دایرکتش آماده شود و دوباره اسکن کن."
+            )
+        }
+        if (!WifiDirect.hasPermission(context)) return QrConnectResult.NeedPermission
+        val wd = runCatching { wifiDirect.state.value }.getOrNull()
+        if (wd == null || !wd.supported) {
+            return QrConnectResult.Failed(
+                "این گوشی وای‌فای دایرکت را پشتیبانی نمی‌کند. هر دو گوشی را به یک وای‌فای وصل کن."
+            )
+        }
+        val link = CompletableDeferred<PeerDevice?>()
+        pendingP2pLink = link
+        pendingP2pToken = payload.token
+        withContext(Dispatchers.Main) {
+            runCatching {
+                wifiDirect.connect(p2pAddress) { ok -> if (!ok) link.complete(null) }
+            }.onFailure { link.complete(null) }
+        }
+        var connected: PeerDevice? = null
+        try {
+            connected = withTimeoutOrNull(P2P_LINK_TIMEOUT_MS) { link.await() }
+        } finally {
+            withContext(NonCancellable) {
+                if (pendingP2pLink === link) pendingP2pLink = null
+                if (connected == null) {
+                    val groupUp = runCatching { wifiDirect.state.value.groupFormed }.getOrDefault(false)
+                    if (!groupUp) {
+                        withContext(Dispatchers.Main) { runCatching { wifiDirect.cancelConnect() } }
+                    }
+                }
             }
         }
-        return null
+        if (connected != null) {
+            markLinked(connected)
+            return QrConnectResult.Connected(connected)
+        }
+        val groupUp = runCatching { wifiDirect.state.value.groupFormed }.getOrDefault(false)
+        return QrConnectResult.Failed(
+            if (groupUp) {
+                "به گوشی مقابل وصل شدی، ولی قاصدک آن جواب نداد. برنامهٔ قاصدک را روی گوشی مقابل باز کن و دوباره اسکن کن."
+            } else {
+                "به گوشی مقابل وصل نشد. وای‌فای هر دو گوشی روشن باشد، صفحهٔ «بارکد من» روی گوشی مقابل باز باشد و دوباره اسکن کن."
+            }
+        )
     }
 
     private fun markLinked(peer: PeerDevice) {

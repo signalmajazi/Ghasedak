@@ -1,8 +1,12 @@
 package ir.ghasedak.app.net
 
 import android.content.Context
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
+import android.provider.Settings
+import android.os.Build
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
@@ -124,4 +128,43 @@ object Net {
 
     /** Android's Wi-Fi Direct group always lives on 192.168.49.0/24. */
     fun isP2pAddress(ip: String): Boolean = isSameSubnet(ip, "192.168.49.1")
+
+    /** True when the Wi-Fi radio is on. Wi-Fi Direct cannot work without it. */
+    fun wifiEnabled(context: Context): Boolean = runCatching {
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        wm?.isWifiEnabled == true
+    }.getOrDefault(false)
+
+    /**
+     * Opens the system Wi-Fi switch. Since Android 10 an app can no longer
+     * turn Wi-Fi on by itself, so the quick panel is the closest thing to
+     * "the app turned it on": one tap and the user is back in the app, which
+     * then continues connecting on its own.
+     */
+    fun openWifiPanel(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                context.startActivity(
+                    Intent(Settings.Panel.ACTION_WIFI).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }.onFailure {
+                runCatching {
+                    context.startActivity(
+                        Intent(Settings.ACTION_WIFI_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }
+            }
+            return
+        }
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        @Suppress("DEPRECATION")
+        val on = runCatching { wm?.setWifiEnabled(true) == true }.getOrDefault(false)
+        if (!on) {
+            runCatching {
+                context.startActivity(
+                    Intent(Settings.ACTION_WIFI_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+        }
+    }
 }
