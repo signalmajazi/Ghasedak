@@ -1,6 +1,7 @@
 package ir.ghasedak.app.core
 
 import java.text.DecimalFormat
+import java.text.DecimalFormatSymbols
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -20,8 +21,11 @@ object Fmt {
     }
 
     private fun trimNum(value: Double): String {
-        val df = DecimalFormat(if (value >= 100) "0" else if (value >= 10) "0.#" else "0.##")
-        return df.format(value)
+        val pattern = if (value >= 100) "0" else if (value >= 10) "0.#" else "0.##"
+        // Always format with ASCII digits, then hand it to fa(): a device set
+        // to Persian would otherwise print Arabic-Indic digits here too.
+        val df = DecimalFormat(pattern, DecimalFormatSymbols(Locale.US))
+        return df.format(value).replace('.', '٫')
     }
 
     /** Human readable file size, e.g. "۴٫۲ مگابایت". */

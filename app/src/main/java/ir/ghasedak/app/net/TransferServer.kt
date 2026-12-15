@@ -53,6 +53,7 @@ private const val MAX_TEXT_LENGTH = 20_000
 private const val MAX_FILES_PER_OFFER = 2_000
 private const val MAX_OBJECT = 64L * 1024 * 1024 * 1024
 private const val PROGRESS_INTERVAL_MS = 180L
+private const val DECISION_TIMEOUT_MS = 75_000L
 
 /**
  * Accepts incoming links on the local network.
@@ -324,7 +325,8 @@ class TransferServer(private val core: Core) {
             totalSize = total,
             groupName = offer.groupName
         )
-        if (!core.askPermission(request)) {
+        // Shorter than the sender's read timeout so it always gets an answer.
+        if (!core.askPermission(request, DECISION_TIMEOUT_MS)) {
             wire.send(
                 Msg.OFFER_REPLY,
                 core.json.encodeToString(OfferReply.serializer(), OfferReply(reason = "declined"))
