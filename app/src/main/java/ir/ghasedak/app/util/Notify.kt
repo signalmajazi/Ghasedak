@@ -100,5 +100,26 @@ object Notify {
         runCatching { NotificationManagerCompat.from(context).cancel(requestId(id)) }
     }
 
+    /** A device wants to pair with us (needs a tap on "allow" inside the app). */
+    fun incomingPairing(context: Context, id: String, peerName: String) {
+        runCatching {
+            ensureChannels(context)
+            val notification = NotificationCompat.Builder(context, CHANNEL_REQUESTS)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle("درخواست اتصال")
+                .setContentText("$peerName می‌خواهد وصل شود؛ برای پذیرش، قاصدک را باز کن")
+                .setContentIntent(openApp(context))
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .build()
+            NotificationManagerCompat.from(context).notify(pairingId(id), notification)
+        }
+    }
+
+    fun cancelIncomingPairing(context: Context, id: String) {
+        runCatching { NotificationManagerCompat.from(context).cancel(pairingId(id)) }
+    }
+
     private fun requestId(id: String): Int = 0x5200 + (id.hashCode() and 0xFFF)
+    private fun pairingId(id: String): Int = 0x5300 + (id.hashCode() and 0xFFF)
 }

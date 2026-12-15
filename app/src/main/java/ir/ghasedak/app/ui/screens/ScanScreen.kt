@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.Dialpad
 import androidx.compose.material.icons.rounded.QrCode
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -63,6 +64,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.zxing.BarcodeFormat
@@ -74,11 +77,14 @@ import com.google.zxing.common.HybridBinarizer
 import ir.ghasedak.app.core.Fmt
 import ir.ghasedak.app.data.Core
 import ir.ghasedak.app.data.PeerDevice
+import ir.ghasedak.app.net.Net
+import ir.ghasedak.app.net.WifiDirect
 import ir.ghasedak.app.ui.components.GCard
 import ir.ghasedak.app.ui.theme.LocalG
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private enum class ConnectMode { SCAN, CODE, NEARBY }
+private enum class ConnectMode { SCAN, CODE, NEARBY, DIRECT }
 
 /**
  * One place to make a connection: scan the other device's code, type its six
@@ -130,7 +136,7 @@ fun ScanScreen(
             Column(Modifier.weight(1f)) {
                 Text("اتصال", style = MaterialTheme.typography.headlineSmall, color = c.text)
                 Text(
-                    "دستگاه مقابل را اسکن کن یا از لیست انتخاب کن",
+                    "اسکن کن، کد بزن یا با وای‌فای دایرکت وصل شو",
                     style = MaterialTheme.typography.labelSmall,
                     color = c.muted
                 )
@@ -138,8 +144,8 @@ fun ScanScreen(
         }
 
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             ModeTab(
                 title = "اسکن",
@@ -159,6 +165,12 @@ fun ScanScreen(
                 active = mode == ConnectMode.NEARBY,
                 modifier = Modifier.weight(1f)
             ) { mode = ConnectMode.NEARBY }
+            ModeTab(
+                title = "دایرکت",
+                icon = Icons.Rounded.Wifi,
+                active = mode == ConnectMode.DIRECT,
+                modifier = Modifier.weight(1f)
+            ) { mode = ConnectMode.DIRECT }
         }
 
         Box(Modifier.weight(1f).padding(horizontal = 18.dp)) {
@@ -200,6 +212,14 @@ fun ScanScreen(
                         onPaired(peer)
                     }
                 )
+
+                ConnectMode.DIRECT -> DirectPanel(
+                    core = core,
+                    onPeer = { peer ->
+                        message = null
+                        onPaired(peer)
+                    }
+                )
             }
         }
 
@@ -229,20 +249,20 @@ private fun ModeTab(
     onClick: () -> Unit
 ) {
     val c = LocalG.current
-    Row(
+    Column(
         modifier
             .clip(RoundedCornerShape(14.dp))
             .background(if (active) c.primarySoft else c.surfaceAlt)
             .clickable { onClick() }
-            .padding(vertical = 10.dp),
-        horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically
+            .padding(vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
     ) {
-        Icon(icon, null, tint = if (active) c.primary else c.muted, modifier = Modifier.size(16.dp))
-        Spacer(Modifier.width(6.dp))
+        Icon(icon, null, tint = if (active) c.primary else c.muted, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.height(3.dp))
         Text(
             title,
-            style = MaterialTheme.typography.labelLarge,
+            style = MaterialTheme.typography.labelSmall,
             color = if (active) c.primary else c.muted
         )
     }
@@ -434,6 +454,270 @@ private fun NearbyPanel(peers: List<PeerDevice>, onPeer: (PeerDevice) -> Unit) {
                 }
             }
         }
+    }
+}
+
+/**
+ * Wi-Fi Direct: no router and no internet. Both phones keep the app open;
+ * one searches and taps the other, Android forms a group, and the two phones
+ * register with each other automatically. Once paired the peer shows up here
+ * and can be used to send in either direction.
+ */
+@Composable
+private fun DirectPanel(core: Core, onPeer: (PeerDevice) -> Unit) {
+    val c = LocalG.current
+    val context = LocalContext.current
+    val state by core.wifiDirect.state.collectAsStateWithLifecycle()
+    val peers by core.peers.collectAsStateWithLifecycle()
+
+    var granted by remember { mutableStateOf(WifiDirect.hasPermission(context)) }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { ok ->
+        granted = ok
+        if (ok) {
+            core.wifiDirect.refresh()
+            core.wifiDirect.discover()
+        }
+    }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        val now = WifiDirect.hasPermission(context)
+        if (now != granted) granted = now
+    }
+
+    LaunchedEffect(granted) {
+        if (!granted) return@LaunchedEffect
+        core.wifiDirect.refresh()
+        core.wifiDirect.discover()
+        while (true) {
+            delay(6000)
+            val current = core.wifiDirect.state.value
+            if (current.groupFormed) core.wifiDirect.requestInfo() else core.wifiDirect.discover()
+        }
+    }
+
+    val p2pPeers = peers.values
+        .filter { Net.isP2pAddress(it.ip) }
+        .sortedByDescending { it.lastSeen }
+
+    if (!state.supported) {
+        GCard(padding = 18.dp) {
+            Text(
+                "این گوشی از وای‌فای دایرکت پشتیبانی نمی‌کند. با وای‌فای مشترک یا اسکن بارکد امتحان کن.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = c.muted
+            )
+        }
+        return
+    }
+
+    if (!granted) {
+        GCard(padding = 18.dp) {
+            Text(
+                "برای اتصال مستقیم بدون مودم، به قاصدک اجازهٔ دیدن دستگاه‌های نزدیک را بده.",
+                style = MaterialTheme.typography.bodySmall,
+                color = c.muted
+            )
+            Spacer(Modifier.height(12.dp))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(c.primary)
+                    .clickable { permissionLauncher.launch(WifiDirect.requiredPermission()) }
+                    .padding(vertical = 12.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("اجازه دادن", style = MaterialTheme.typography.labelLarge, color = c.onPrimary)
+            }
+        }
+        return
+    }
+
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            GCard(padding = 16.dp) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Wifi, null, tint = c.primary, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            if (state.groupFormed) "وای‌فای دایرکت برقرار است"
+                            else "بدون مودم و اینترنت",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = c.text
+                        )
+                        Text(
+                            if (state.groupFormed) {
+                                if (state.groupOwner) "این گوشی میزبان گروه است"
+                                else "به گوشی میزبان وصل هستی"
+                            } else {
+                                "روی هر دو گوشی قاصدک باز باشد؛ یکی جست‌وجو کند و گوشی مقابل را بزند."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.muted
+                        )
+                    }
+                }
+            }
+        }
+
+        if (state.groupFormed) {
+            if (p2pPeers.isNotEmpty()) {
+                items(p2pPeers, key = { "p2p-${it.id}" }) { peer ->
+                    GCard(padding = 12.dp, onClick = { onPeer(peer) }) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                Modifier.size(40.dp).clip(CircleShape).background(c.primarySoft),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    peer.name.take(1),
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = c.primary
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    Fmt.ltr(peer.name),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = c.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    Fmt.ltr(peer.ip) + " · جفت‌شده",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = c.muted
+                                )
+                            }
+                            Text("ارسال فایل", style = MaterialTheme.typography.labelLarge, color = c.primary)
+                        }
+                    }
+                }
+            } else {
+                item {
+                    GCard(padding = 16.dp) {
+                        Text(
+                            if (state.groupOwner) {
+                                "گوشی مقابل هنوز وصل نشده است. تا برنامهٔ قاصدک روی آن باز شود صبر کن."
+                            } else {
+                                "در حال جفت‌سازی با گوشی مقابل… برنامهٔ قاصدک را روی آن باز نگه دار."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.muted
+                        )
+                    }
+                }
+            }
+            state.message?.let { msg ->
+                item {
+                    Text(msg, style = MaterialTheme.typography.labelSmall, color = c.muted)
+                }
+            }
+            item {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(c.surfaceAlt)
+                        .clickable { core.wifiDirect.removeGroup() }
+                        .padding(vertical = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("قطع وای‌فای دایرکت", style = MaterialTheme.typography.labelLarge, color = c.error)
+                }
+            }
+        } else {
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    PanelButton(
+                        title = "جست‌وجوی گوشی‌ها",
+                        icon = Icons.Rounded.Refresh,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        core.wifiDirect.discover()
+                        core.wifiDirect.requestPeers()
+                    }
+                    PanelButton(
+                        title = "میزبانی این گوشی",
+                        icon = Icons.Rounded.Wifi,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        core.wifiDirect.createGroup()
+                    }
+                }
+            }
+            state.message?.let { msg ->
+                item {
+                    Text(msg, style = MaterialTheme.typography.labelSmall, color = c.muted)
+                }
+            }
+            if (state.peers.isEmpty()) {
+                item {
+                    GCard(padding = 16.dp) {
+                        Text(
+                            "هنوز گوشی‌ای پیدا نشده. روی گوشی مقابل هم قاصدک را باز کن، سپس دوباره جست‌وجو بزن.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.muted
+                        )
+                    }
+                }
+            } else {
+                items(state.peers, key = { it.address }) { device ->
+                    GCard(padding = 12.dp, onClick = { core.wifiDirect.connect(device.address) }) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Devices, null, tint = c.primary, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    Fmt.ltr(device.name),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = c.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    Fmt.ltr(device.address),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = c.muted
+                                )
+                            }
+                            Text(
+                                if (device.available) "اتصال" else "در دسترس نیست",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (device.available) c.primary else c.muted
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PanelButton(
+    title: String,
+    icon: ImageVector,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val c = LocalG.current
+    Row(
+        modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(c.surfaceAlt)
+            .clickable { onClick() }
+            .padding(vertical = 12.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, null, tint = c.primary, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(title, style = MaterialTheme.typography.labelMedium, color = c.text)
     }
 }
 

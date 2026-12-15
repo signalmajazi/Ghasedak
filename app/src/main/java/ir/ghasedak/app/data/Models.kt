@@ -52,8 +52,14 @@ data class PeerDevice(
     val fingerprint: String = "",
     val platform: String = "android",
     /** Secret learned from a scanned QR or a typed pairing code. */
-    val pairToken: String = ""
-)
+    val pairToken: String = "",
+    /** Other addresses this device may answer on (QR carries several). */
+    val altIps: List<String> = emptyList()
+) {
+    /** Every address to try, primary first. */
+    fun addresses(): List<String> =
+        (listOf(ip) + altIps).filter { it.isNotBlank() && it != "0.0.0.0" }.distinct()
+}
 
 @Serializable
 data class Group(

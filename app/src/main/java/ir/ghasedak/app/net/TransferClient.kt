@@ -26,6 +26,7 @@ import java.io.FileInputStream
 import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import kotlin.math.max
 
@@ -52,12 +53,8 @@ class TransferClient(private val core: Core) {
         var socket: Socket? = null
         var wire: Wire? = null
         try {
-            if (peer.ip.isBlank() || peer.port <= 0) return SendResult.Unreachable
-            val s = Socket()
-            s.connect(InetSocketAddress(peer.ip, peer.port), CONNECT_TIMEOUT_MS)
-            s.tcpNoDelay = true
-            s.receiveBufferSize = 1024 * 1024
-            s.sendBufferSize = 1024 * 1024
+            if (peer.addresses().isEmpty() || peer.port <= 0) return SendResult.Unreachable
+            val s = openSocket(peer, CONNECT_TIMEOUT_MS) ?: return SendResult.Unreachable
             socket = s
             wire = Wire(s.getInputStream(), s.getOutputStream())
 
@@ -66,9 +63,12 @@ class TransferClient(private val core: Core) {
                 name = core.deviceName,
                 token = peer.pairToken.ifBlank { core.token.value },
                 publicKey = core.publicKeyB64,
-                versionCode = BuildConfig.VERSION_CODE
+                versionCode = BuildConfig.VERSION_CODE,
+                port = core.port
             )
             wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
+            // The other person may need to tap "allow" before answering.
+            s.soTimeout = PAIRING_TIMEOUT_MS
             val ackRaw = wire.readRaw() ?: return SendResult.Unreachable
             if (ackRaw.size > MAX_ACK_BYTES) return SendResult.Failed("پاسخ نامعتبر")
             val ack = runCatching {
@@ -83,9 +83,15 @@ class TransferClient(private val core: Core) {
                 }
             }
             if (ack.publicKey.isBlank()) return SendResult.Failed("پاسخ نامعتبر")
-            // The peer accepted us, so it is safe to remember it for the
-            // return direction too.
-            core.trustPeer(ack.id, ack.name, ack.publicKey)
+            // The peer accepted us, so remember its real address and server
+            // port: that is what makes sending back to us work later.
+            core.rememberPeerAddress(
+                id = ack.id,
+                name = ack.name,
+                publicKey = ack.publicKey,
+                ip = s.inetAddress?.hostAddress ?: peer.ip,
+                port = ack.port.takeIf { it in 1024..65535 } ?: peer.port
+            )
 
             val peerPublic = Crypto.decodePublic(ack.publicKey)
             val salt = Crypto.sha256(
@@ -121,7 +127,12 @@ class TransferClient(private val core: Core) {
             }
         } catch (e: Exception) {
             return if (socket?.isConnected != true) SendResult.Unreachable
-            else SendResult.Failed(e.message ?: "خطای شبکه")
+            else when (e) {
+                is SocketTimeoutException -> SendResult.Failed(
+                    "دستگاه مقابل پاسخ نداد؛ برنامهٔ قاصدک را روی آن باز کن و دوباره بفرست"
+                )
+                else -> SendResult.Failed(e.message ?: "خطای شبکه")
+            }
         } finally {
             runCatching { wire?.send(Msg.BYE, "{}") }
             runCatching { wire?.close() }
@@ -234,6 +245,112 @@ class TransferClient(private val core: Core) {
     }
 
     /**
+     * Tries every known address of the peer and returns the first socket that
+     * connects. A scanned QR may carry several addresses (Wi-Fi, hotspot,
+     * Wi-Fi Direct); only one of them is reachable from here.
+     */
+    private fun openSocket(peer: PeerDevice, timeoutMs: Int): Socket? {
+        for (address in peer.addresses()) {
+            val candidate = Socket()
+            try {
+                candidate.connect(InetSocketAddress(address, peer.port), timeoutMs)
+                candidate.tcpNoDelay = true
+                candidate.receiveBufferSize = 1024 * 1024
+                candidate.sendBufferSize = 1024 * 1024
+                return candidate
+            } catch (_: Exception) {
+                runCatching { candidate.close() }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Called right after a Wi-Fi Direct group forms, when this phone is the
+     * client (not the group owner). Walks the ports Ghasedak listens on at the
+     * group owner's address, says hello with our own listening port, and
+     * returns the owner as a peer. The owner gets a normal pairing prompt
+     * (or answers silently when the two phones already trust each other).
+     */
+    fun register(ownerIp: String, myPort: Int): PeerDevice? {
+        var socket: Socket? = null
+        var wire: Wire? = null
+        try {
+            if (ownerIp.isBlank()) return null
+            var opened: Socket? = null
+            var connectedPort = 0
+            for (p in SERVER_PORT_FIRST..SERVER_PORT_LAST) {
+                val candidate = Socket()
+                try {
+                    candidate.connect(InetSocketAddress(ownerIp, p), REGISTER_CONNECT_TIMEOUT_MS)
+                    opened = candidate
+                    connectedPort = p
+                    break
+                } catch (_: Exception) {
+                    runCatching { candidate.close() }
+                }
+            }
+            val s = opened ?: return null
+            socket = s
+            s.tcpNoDelay = true
+            s.receiveBufferSize = 1024 * 1024
+            s.sendBufferSize = 1024 * 1024
+            wire = Wire(s.getInputStream(), s.getOutputStream())
+
+            val hello = Hello(
+                id = core.deviceId,
+                name = core.deviceName,
+                token = core.token.value,
+                publicKey = core.publicKeyB64,
+                versionCode = BuildConfig.VERSION_CODE,
+                port = myPort
+            )
+            wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
+            s.soTimeout = PAIRING_TIMEOUT_MS
+            val ackRaw = wire.readRaw() ?: return null
+            if (ackRaw.size > MAX_ACK_BYTES) return null
+            val ack = runCatching {
+                json.decodeFromString(HelloAck.serializer(), String(ackRaw, Charsets.UTF_8))
+            }.getOrNull() ?: return null
+            if (!ack.ok || ack.publicKey.isBlank() || ack.id.isBlank()) return null
+
+            val serverPort = ack.port.takeIf { it in 1024..65535 } ?: connectedPort
+            val salt = Crypto.sha256(
+                listOf(core.deviceId, ack.id).sorted().joinToString("|")
+            ).toByteArray(Charsets.UTF_8)
+            val key = Crypto.deriveKey(
+                core.keyPair.private,
+                Crypto.decodePublic(ack.publicKey),
+                salt
+            )
+            wire.setBox(CryptoBox(key))
+            runCatching { wire.send(Msg.BYE, "{}") }
+            core.rememberPeerAddress(
+                id = ack.id,
+                name = ack.name,
+                publicKey = ack.publicKey,
+                ip = ownerIp,
+                port = serverPort
+            )
+            return PeerDevice(
+                id = ack.id,
+                name = ack.name,
+                ip = ownerIp,
+                port = serverPort,
+                versionCode = ack.versionCode,
+                lastSeen = System.currentTimeMillis(),
+                trusted = true,
+                fingerprint = Crypto.fingerprint(ack.publicKey)
+            )
+        } catch (_: Exception) {
+            return null
+        } finally {
+            runCatching { wire?.close() }
+            runCatching { socket?.close() }
+        }
+    }
+
+    /**
      * Blocking handshake that only asks "is this token accepted?".
      * The peer answers quietly, so probing every nearby device does not
      * bother anyone with a pairing prompt.
@@ -242,9 +359,8 @@ class TransferClient(private val core: Core) {
         var socket: Socket? = null
         var wire: Wire? = null
         try {
-            if (peer.ip.isBlank() || peer.port <= 0) return false
-            val s = Socket()
-            s.connect(InetSocketAddress(peer.ip, peer.port), PROBE_TIMEOUT_MS)
+            if (peer.addresses().isEmpty() || peer.port <= 0) return false
+            val s = openSocket(peer, PROBE_TIMEOUT_MS) ?: return false
             socket = s
             wire = Wire(s.getInputStream(), s.getOutputStream())
             val hello = Hello(
@@ -253,7 +369,8 @@ class TransferClient(private val core: Core) {
                 token = token,
                 publicKey = core.publicKeyB64,
                 versionCode = BuildConfig.VERSION_CODE,
-                probe = true
+                probe = true,
+                port = core.port
             )
             wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
             val ackRaw = wire.readRaw() ?: return false
@@ -262,7 +379,13 @@ class TransferClient(private val core: Core) {
                 json.decodeFromString(HelloAck.serializer(), String(ackRaw, Charsets.UTF_8))
             }.getOrNull() ?: return false
             if (!ack.ok || ack.publicKey.isBlank()) return false
-            core.trustPeer(ack.id, ack.name, ack.publicKey)
+            core.rememberPeerAddress(
+                id = ack.id,
+                name = ack.name,
+                publicKey = ack.publicKey,
+                ip = s.inetAddress?.hostAddress ?: peer.ip,
+                port = ack.port.takeIf { it in 1024..65535 } ?: peer.port
+            )
             return true
         } catch (_: Exception) {
             return false
@@ -276,9 +399,8 @@ class TransferClient(private val core: Core) {
         var socket: Socket? = null
         var wire: Wire? = null
         try {
-            if (peer.ip.isBlank() || peer.port <= 0) return false
-            val s = Socket()
-            s.connect(InetSocketAddress(peer.ip, peer.port), CONNECT_TIMEOUT_MS)
+            if (peer.addresses().isEmpty() || peer.port <= 0) return false
+            val s = openSocket(peer, CONNECT_TIMEOUT_MS) ?: return false
             socket = s
             wire = Wire(s.getInputStream(), s.getOutputStream())
             val hello = Hello(
@@ -286,14 +408,22 @@ class TransferClient(private val core: Core) {
                 name = core.deviceName,
                 token = peer.pairToken.ifBlank { core.token.value },
                 publicKey = core.publicKeyB64,
-                versionCode = BuildConfig.VERSION_CODE
+                versionCode = BuildConfig.VERSION_CODE,
+                port = core.port
             )
             wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
+            s.soTimeout = PAIRING_TIMEOUT_MS
             val ackRaw = wire.readRaw() ?: return false
             if (ackRaw.size > MAX_ACK_BYTES) return false
             val ack = json.decodeFromString(HelloAck.serializer(), String(ackRaw, Charsets.UTF_8))
             if (!ack.ok || ack.publicKey.isBlank()) return false
-            core.trustPeer(ack.id, ack.name, ack.publicKey)
+            core.rememberPeerAddress(
+                id = ack.id,
+                name = ack.name,
+                publicKey = ack.publicKey,
+                ip = s.inetAddress?.hostAddress ?: peer.ip,
+                port = ack.port.takeIf { it in 1024..65535 } ?: peer.port
+            )
             val salt = Crypto.sha256(listOf(core.deviceId, ack.id).sorted().joinToString("|"))
                 .toByteArray(Charsets.UTF_8)
             val key = Crypto.deriveKey(core.keyPair.private, Crypto.decodePublic(ack.publicKey), salt)
@@ -376,8 +506,12 @@ class TransferClient(private val core: Core) {
     }
 
     companion object {
-        private const val CONNECT_TIMEOUT_MS = 6000
-        private const val PROBE_TIMEOUT_MS = 2500
+        private const val CONNECT_TIMEOUT_MS = 2500
+        private const val PROBE_TIMEOUT_MS = 1500
+        private const val REGISTER_CONNECT_TIMEOUT_MS = 1200
+        private const val SERVER_PORT_FIRST = 8787
+        private const val SERVER_PORT_LAST = 8807
+        private const val PAIRING_TIMEOUT_MS = 95_000
         private const val READ_TIMEOUT_MS = 120_000
         private const val MAX_ACK_BYTES = 64 * 1024
     }

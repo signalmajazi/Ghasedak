@@ -119,6 +119,11 @@ class Discovery(
         if (existing == null) onPeerAppeared?.invoke(peer)
     }
 
+    /** Sends one announcement right away (used when a Wi-Fi Direct group forms). */
+    fun announceNow() {
+        runCatching { announce() }
+    }
+
     private fun announce() {
         val s = socket ?: return
         val payload = runCatching {

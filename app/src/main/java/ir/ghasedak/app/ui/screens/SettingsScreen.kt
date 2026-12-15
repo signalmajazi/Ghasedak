@@ -71,7 +71,6 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
     val state by core.state.collectAsStateWithLifecycle()
     val settings = state.settings
     var nameDialog by remember { mutableStateOf(false) }
-    var wifiDialog by remember { mutableStateOf(false) }
 
     val lockState by core.lock.state.collectAsStateWithLifecycle()
     var biometricReady by remember { mutableStateOf(BiometricAuth.canUse(core.context)) }
@@ -214,8 +213,8 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
                 DividerLine()
                 SettingRow(
                     title = "بدون روتر (وای‌فای دایرکت)",
-                    subtitle = "وقتی هیچ مودمی نیست",
-                    onClick = { wifiDialog = true }
+                    subtitle = "وقتی هیچ مودمی نیست؛ از تب «دایرکت» وصل شو",
+                    onClick = onScan
                 )
                 SettingRow(
                     title = "اتصال با بارکد",
@@ -403,10 +402,6 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
         )
     }
 
-    if (wifiDialog) {
-        WifiDirectDialog(core = core, onDismiss = { wifiDialog = false })
-    }
-
     if (setupPin) {
         PinSetupDialog(
             title = "قفل برنامه",
@@ -527,64 +522,4 @@ private fun SettingRow(
         }
         trailing?.invoke()
     }
-}
-
-@Composable
-private fun WifiDirectDialog(core: Core, onDismiss: () -> Unit) {
-    val c = LocalG.current
-    val state by core.wifiDirect.state.collectAsStateWithLifecycle()
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("وای‌فای دایرکت") },
-        text = {
-            Column {
-                Text(
-                    "اگر هیچ مودم یا وای‌فای مشترکی نیست، این گوشی می‌تواند میزبان گروه شود.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = c.muted
-                )
-                Spacer(Modifier.height(10.dp))
-                if (!state.supported) {
-                    Text("این دستگاه از وای‌فای دایرکت پشتیبانی نمی‌کند.", color = c.error)
-                } else {
-                    if (state.ownerIp != null) {
-                        Text(
-                            Fmt.fa("آدرس میزبان: ${state.ownerIp}"),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = c.primary
-                        )
-                        Spacer(Modifier.height(6.dp))
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = { core.wifiDirect.createGroup() }) { Text("ساخت گروه") }
-                        TextButton(onClick = { core.wifiDirect.discover() }) { Text("جست‌وجو") }
-                        TextButton(onClick = { core.wifiDirect.removeGroup() }) { Text("بستن") }
-                    }
-                    state.message?.let {
-                        Text(it, style = MaterialTheme.typography.labelSmall, color = c.muted)
-                    }
-                    if (state.peers.isNotEmpty()) {
-                        Spacer(Modifier.height(8.dp))
-                        state.peers.forEach { (name, address) ->
-                            Row(
-                                Modifier.fillMaxWidth()
-                                    .clickable { core.wifiDirect.connect(address) }
-                                    .padding(vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    Icons.Rounded.Wifi, null, tint = c.primary,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(Fmt.ltr(name), style = MaterialTheme.typography.bodySmall, color = c.text)
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("بستن") } }
-    )
 }

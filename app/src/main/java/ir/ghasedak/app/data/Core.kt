@@ -68,6 +68,7 @@ class Core(val context: Context) {
     companion object {
         private const val TOKEN_TTL_MS = 10 * 60 * 1000L
         private const val TOKEN_ROTATE_MS = 5 * 60 * 1000L
+        private const val P2P_OWNER_IP = "192.168.49.1"
 
         @Volatile
         private var instance: Core? = null
@@ -133,6 +134,9 @@ class Core(val context: Context) {
 
     private val pendingDecisions = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
     private val pairDecisions = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+
+    private val _sendDraft = MutableStateFlow(SendDraft())
+    val sendDraft: StateFlow<SendDraft> = _sendDraft.asStateFlow()
 
     private val _pairRequests = MutableStateFlow<List<PairRequest>>(emptyList())
     val pairRequests: StateFlow<List<PairRequest>> = _pairRequests.asStateFlow()
@@ -220,6 +224,15 @@ class Core(val context: Context) {
         updateSettings { it.copy(deviceName = clean) }
     }
 
+    /** Files and targets picked on the send screen survive a trip to scan. */
+    fun saveSendDraft(draft: SendDraft) {
+        _sendDraft.value = draft
+    }
+
+    fun clearSendDraft() {
+        _sendDraft.value = SendDraft()
+    }
+
     // ------------------------------------------------------------ lifecycle
 
     fun start() {
@@ -244,6 +257,23 @@ class Core(val context: Context) {
         engine = TransferEngine(this)
         engine.start()
 
+        // Wi-Fi Direct is kept ready from launch. Once a group forms, the
+        // non-owner calls the owner so both sides learn each other's address
+        // and port; from then on sending works in both directions.
+        runCatching {
+            wifiDirect.onGroupFormed = { info, _ ->
+                if (!info.isGroupOwner) {
+                    val ownerIp = info.groupOwnerAddress?.hostAddress ?: P2P_OWNER_IP
+                    scope.launch { registerWithGroupOwner(ownerIp) }
+                } else {
+                    discovery.announceNow()
+                }
+            }
+            wifiDirect.onGroupLost = {
+                wifiDirect.setMessage(null)
+            }
+        }
+
         discovery.onPeerAppeared = { peer -> engine.onPeerAvailable(peer) }
         discovery.start(scope)
         scope.launch { cleanStagedCopies() }
@@ -267,9 +297,24 @@ class Core(val context: Context) {
                 val now = System.currentTimeMillis()
                 val cutoff = now - 15000
                 val keepTrustedUntil = now - 10 * 60 * 1000
+                val p2pUp = runCatching { wifiDirect.state.value.groupFormed }.getOrDefault(false)
+                if (p2pUp) {
+                    // While a Wi-Fi Direct group is up, everyone on its subnet
+                    // is reachable; keep them fresh instead of letting the
+                    // idle timeout drop them from the device list.
+                    var touched = false
+                    val refreshed = peers.value.mapValues { (_, p) ->
+                        if (Net.isP2pAddress(p.ip)) {
+                            touched = true
+                            p.copy(lastSeen = now)
+                        } else p
+                    }
+                    if (touched) peers.value = refreshed
+                }
                 val alive = peers.value.filterValues {
                     it.lastSeen > cutoff ||
                         activeSessions.value.containsKey(it.id) ||
+                        (p2pUp && Net.isP2pAddress(it.ip) && it.lastSeen > keepTrustedUntil) ||
                         ((it.trusted || it.pairToken.isNotBlank()) && it.lastSeen > keepTrustedUntil)
                 }
                 if (alive.size != peers.value.size) peers.value = alive
@@ -291,7 +336,9 @@ class Core(val context: Context) {
                 map.forEach { (id, peer) ->
                     val old = known[id]
                     if (old == null || old.name != peer.name || old.ip != peer.ip || old.port != peer.port) {
-                        known[id] = peer
+                        // A pairing token is a short lived secret; keep it in
+                        // memory only, never in the saved state file.
+                        known[id] = peer.copy(pairToken = "")
                         changed = true
                     }
                 }
@@ -566,14 +613,18 @@ class Core(val context: Context) {
      * Asked when a device without a valid token wants to connect. Tapping a
      * device in the list is enough then; no QR needs to change hands.
      */
-    suspend fun askPairing(request: PairRequest, timeoutMs: Long = 45_000): Boolean {
+    suspend fun askPairing(request: PairRequest, timeoutMs: Long = 90_000): Boolean {
         if (_pairRequests.value.any { it.peerId == request.peerId }) return false
         val deferred = CompletableDeferred<Boolean>()
         pairDecisions[request.id] = deferred
         _pairRequests.value = _pairRequests.value + request
+        // When the app is in the background or behind the lock screen the
+        // dialog is hidden, so the notification shade has to say it too.
+        Notify.incomingPairing(context, request.id, request.peerName)
         val result = withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
         pairDecisions.remove(request.id)
         _pairRequests.value = _pairRequests.value.filterNot { it.id == request.id }
+        Notify.cancelIncomingPairing(context, request.id)
         return result
     }
 
@@ -746,15 +797,19 @@ class Core(val context: Context) {
         return candidate
     }
 
-    fun qrPayload(): QrPayload = QrPayload(
-        id = deviceId,
-        name = deviceName,
-        ip = Net.localIpv4() ?: "0.0.0.0",
-        port = port,
-        token = _token.value,
-        fp = fingerprint,
-        versionCode = BuildConfig.VERSION_CODE
-    )
+    fun qrPayload(): QrPayload {
+        val ips = Net.localIpv4s(context)
+        return QrPayload(
+            id = deviceId,
+            name = deviceName,
+            ip = ips.firstOrNull() ?: "0.0.0.0",
+            port = port,
+            token = _token.value,
+            fp = fingerprint,
+            versionCode = BuildConfig.VERSION_CODE,
+            ips = ips
+        )
+    }
 
     fun parseQr(text: String): QrPayload? =
         runCatching { json.decodeFromString(QrPayload.serializer(), text) }.getOrNull()
@@ -789,19 +844,71 @@ class Core(val context: Context) {
     }
 
     fun peerFromQr(payload: QrPayload): PeerDevice {
+        val candidates = (listOf(payload.ip) + payload.ips)
+            .filter { it.isNotBlank() && it != "0.0.0.0" }
+            .distinct()
+        val primary = candidates.firstOrNull() ?: payload.ip
         val peer = PeerDevice(
             id = payload.id,
             name = payload.name,
-            ip = payload.ip,
+            ip = primary,
             port = payload.port,
             versionCode = payload.versionCode,
             fingerprint = payload.fp,
             lastSeen = System.currentTimeMillis(),
-            pairToken = payload.token
+            pairToken = payload.token,
+            altIps = candidates.drop(1)
         )
         runCatching { discovery.inject(peer) }
         peers.value = peers.value + (peer.id to peer)
         return peer
+    }
+
+    /**
+     * Remembers the address and listening port a peer just proved it answers
+     * on. Without this the receiver would keep the sender's temporary source
+     * port and could never call back.
+     */
+    fun rememberPeerAddress(id: String, name: String, publicKey: String, ip: String, port: Int) {
+        if (id.isBlank() || ip.isBlank() || port !in 1024..65535) return
+        trustPeer(id, name, publicKey)
+        val current = peers.value[id]
+        val fp = current?.fingerprint?.takeIf { it.isNotBlank() } ?: Crypto.fingerprint(publicKey)
+        val updated = (current ?: PeerDevice(id = id, name = name, ip = ip, port = port)).copy(
+            name = name.ifBlank { current?.name ?: name },
+            ip = ip,
+            port = port,
+            lastSeen = System.currentTimeMillis(),
+            trusted = true,
+            fingerprint = fp
+        )
+        peers.value = peers.value + (id to updated)
+        runCatching { discovery.inject(updated) }
+    }
+
+    /**
+     * Wi-Fi Direct: after the group forms, the non-owner calls the owner.
+     * Retries for a while so a phone whose app is just being opened still
+     * gets found.
+     */
+    private suspend fun registerWithGroupOwner(ownerIp: String) {
+        repeat(20) {
+            if (!wifiDirect.state.value.groupFormed) return
+            val owner = withContext(Dispatchers.IO) {
+                runCatching { engine.registerAt(ownerIp) }.getOrNull()
+            }
+            if (owner != null) {
+                val fresh = owner.copy(lastSeen = System.currentTimeMillis(), trusted = true)
+                peers.value = peers.value + (fresh.id to fresh)
+                runCatching { discovery.inject(fresh) }
+                wifiDirect.markRegistered()
+                return
+            }
+            delay(2500)
+        }
+        if (wifiDirect.state.value.groupFormed) {
+            wifiDirect.setMessage("به گوشی مقابل وصل نشد؛ برنامهٔ قاصدک را روی آن باز کن و دوباره امتحان کن")
+        }
     }
 
     /** A live peer if it is online, otherwise the last known address of it. */
@@ -867,4 +974,11 @@ data class OutgoingFile(
     val relativePath: String? = null,
     /** True when [path] is a cache copy that should be removed after sending. */
     val temporary: Boolean = false
+)
+
+/** Selected files and targets on the send screen. */
+data class SendDraft(
+    val files: List<OutgoingFile> = emptyList(),
+    val peerIds: List<String> = emptyList(),
+    val groupId: String? = null
 )

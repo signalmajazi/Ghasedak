@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.TextSnippet
 import androidx.compose.material.icons.rounded.UploadFile
@@ -59,6 +60,7 @@ import ir.ghasedak.app.data.Core
 import ir.ghasedak.app.data.Group
 import ir.ghasedak.app.data.OutgoingFile
 import ir.ghasedak.app.data.PeerDevice
+import ir.ghasedak.app.data.SendDraft
 import ir.ghasedak.app.ui.components.BigActionButton
 import ir.ghasedak.app.ui.components.EmptyState
 import ir.ghasedak.app.ui.components.FileBadge
@@ -73,13 +75,28 @@ import kotlinx.coroutines.withContext
 fun SendScreen(
     core: Core,
     presetPeerIds: List<String> = emptyList(),
-    onSent: () -> Unit
+    onSent: () -> Unit,
+    onConnect: () -> Unit = {}
 ) {
     val c = LocalG.current
     val scope = rememberCoroutineScope()
-    val selectedFiles = remember { mutableStateListOf<OutgoingFile>() }
-    val selectedPeers = remember { mutableStateListOf<String>() }
-    var selectedGroup by remember { mutableStateOf<Group?>(null) }
+
+    // Files picked before going to the scan/direct screen come back with us.
+    val initialDraft = remember { core.sendDraft.value }
+    val selectedFiles = remember {
+        mutableStateListOf<OutgoingFile>().also { it.addAll(initialDraft.files) }
+    }
+    val selectedPeers = remember {
+        mutableStateListOf<String>().also { list ->
+            list.addAll(initialDraft.peerIds)
+            presetPeerIds.forEach { id -> if (id.isNotBlank() && !list.contains(id)) list.add(id) }
+        }
+    }
+    var selectedGroup by remember {
+        mutableStateOf(
+            initialDraft.groupId?.let { id -> core.state.value.groups.firstOrNull { it.id == id } }
+        )
+    }
     var textDialog by remember { mutableStateOf(false) }
     var textValue by remember { mutableStateOf("") }
     var scanning by remember { mutableStateOf(false) }
@@ -92,6 +109,20 @@ fun SendScreen(
         presetPeerIds.forEach { id ->
             if (id.isNotBlank() && !selectedPeers.contains(id)) selectedPeers.add(id)
         }
+    }
+
+    androidx.compose.runtime.LaunchedEffect(
+        selectedFiles.toList(),
+        selectedPeers.toList(),
+        selectedGroup?.id
+    ) {
+        core.saveSendDraft(
+            SendDraft(
+                files = selectedFiles.toList(),
+                peerIds = selectedPeers.toList(),
+                groupId = selectedGroup?.id
+            )
+        )
     }
 
     val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -220,11 +251,34 @@ fun SendScreen(
         item {
             GCard {
                 SectionHeader(title = "به کی؟", icon = Icons.Rounded.Groups)
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(c.surfaceAlt)
+                        .clickable { onConnect() }
+                        .padding(vertical = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Rounded.QrCodeScanner, null, tint = c.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "اسکن بارکد یا وای‌فای دایرکت",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = c.text
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
                 if (peers.isEmpty() && groups.isEmpty()) {
                     EmptyState(
                         icon = Icons.Rounded.Groups,
                         title = "کسی پیدا نشد",
-                        subtitle = "وای‌فای هر دو دستگاه روشن باشد یا بارکد را اسکن کن."
+                        subtitle = "روی هر دو گوشی وای‌فای روشن باشد، یا از دکمهٔ بالا بارکد را اسکن یا وای‌فای دایرکت را وصل کن."
                     )
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -269,6 +323,7 @@ fun SendScreen(
                 enabled = selectedFiles.isNotEmpty() && targets.isNotEmpty(),
                 onClick = {
                     core.sendOutgoing(selectedFiles.toList(), targets, selectedGroup)
+                    core.clearSendDraft()
                     selectedFiles.clear()
                     selectedPeers.clear()
                     selectedGroup = null

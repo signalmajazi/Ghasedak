@@ -184,7 +184,8 @@ private fun AppRoot(core: Core) {
                     SendScreen(
                         core = core,
                         presetPeerIds = preset,
-                        onSent = { nav.navigate("transfers") { popUpTo("home") } }
+                        onSent = { nav.navigate("transfers") { popUpTo("home") } },
+                        onConnect = { nav.navigate("scan") }
                     )
                 }
                 composable("transfers") { TransfersScreen(core) }

@@ -28,7 +28,9 @@ data class Hello(
     val platform: String = "android",
     val trusted: Boolean = false,
     /** A code probe: never prompt the user, just say yes or no. */
-    val probe: Boolean = false
+    val probe: Boolean = false,
+    /** Port this device listens on, so the other side can call back. */
+    val port: Int = 0
 )
 
 @Serializable
@@ -38,7 +40,9 @@ data class HelloAck(
     val name: String = "",
     val publicKey: String = "",
     val reason: String? = null,
-    val versionCode: Int = 0
+    val versionCode: Int = 0,
+    /** Port the answering device listens on. */
+    val port: Int = 0
 )
 
 @Serializable
@@ -113,5 +117,7 @@ data class QrPayload(
     val port: Int,
     val token: String,
     val fp: String = "",
-    val versionCode: Int = 0
+    val versionCode: Int = 0,
+    /** Every address this device can be reached at, best first. */
+    val ips: List<String> = emptyList()
 )

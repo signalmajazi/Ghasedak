@@ -148,6 +148,9 @@ class TransferEngine(private val core: Core) {
     /** Blocking handshake used to find which device owns a pairing code. */
     fun probe(peer: PeerDevice, code: String): Boolean = client.probe(peer, code)
 
+    /** Wi-Fi Direct: calls the group owner and returns it as a peer, or null. */
+    fun registerAt(ownerIp: String): PeerDevice? = client.register(ownerIp, core.port)
+
     fun enqueueText(peer: PeerDevice, text: String) {
         scope.launch {
             val ok = client.sendText(peer, text)

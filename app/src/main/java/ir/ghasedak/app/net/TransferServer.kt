@@ -54,7 +54,8 @@ private const val MAX_TEXT_LENGTH = 20_000
 private const val MAX_FILES_PER_OFFER = 2_000
 private const val MAX_OBJECT = 64L * 1024 * 1024 * 1024
 private const val PROGRESS_INTERVAL_MS = 180L
-private const val DECISION_TIMEOUT_MS = 75_000L
+private const val DECISION_TIMEOUT_MS = 95_000L
+private const val DEFAULT_PORT = 8787
 
 /**
  * Accepts incoming links on the local network.
@@ -161,16 +162,17 @@ class TransferServer(private val core: Core) {
             if (hello.id.isBlank() || hello.publicKey.isBlank()) return
 
             if (core.isBlocked(hello.id)) {
-                replyHello(wire, HelloAck(ok = false, reason = "blocked"))
+                replyHello(wire, HelloAck(ok = false, reason = "blocked", port = core.port))
                 return
             }
 
-            val trusted = core.isTrusted(hello.id, hello.publicKey)
+            val wasTrusted = core.isTrusted(hello.id, hello.publicKey)
+            var trusted = wasTrusted
             if (!trusted && !core.tokenMatches(hello.token)) {
                 if (hello.probe) {
                     // A code probe: answer quietly instead of bothering the user.
                     noteFailure(address)
-                    replyHello(wire, HelloAck(ok = false, reason = "pairing"))
+                    replyHello(wire, HelloAck(ok = false, reason = "pairing", port = core.port))
                     return
                 }
                 // Ask the user instead of refusing outright: tapping a device
@@ -186,9 +188,10 @@ class TransferServer(private val core: Core) {
                 )
                 if (!approved) {
                     noteFailure(address)
-                    replyHello(wire, HelloAck(ok = false, reason = "pairing"))
+                    replyHello(wire, HelloAck(ok = false, reason = "pairing", port = core.port))
                     return
                 }
+                trusted = true
             }
             clearFailures(address)
 
@@ -199,7 +202,8 @@ class TransferServer(private val core: Core) {
                     id = core.deviceId,
                     name = core.deviceName,
                     publicKey = core.publicKeyB64,
-                    versionCode = BuildConfig.VERSION_CODE
+                    versionCode = BuildConfig.VERSION_CODE,
+                    port = core.port
                 )
             )
 
@@ -212,11 +216,17 @@ class TransferServer(private val core: Core) {
             socket.soTimeout = IDLE_TIMEOUT_MS
 
             peerId = hello.id
+            // hello.port is the port the sender listens on; socket.port is
+            // only this connection's ephemeral source port and would be dead
+            // the moment the transfer ends.
+            val peerPort = hello.port.takeIf { it in 1024..65535 }
+                ?: core.peers.value[hello.id]?.port?.takeIf { it in 1024..65535 }
+                ?: DEFAULT_PORT
             val peer = PeerDevice(
                 id = hello.id,
                 name = hello.name,
                 ip = address,
-                port = socket.port,
+                port = peerPort,
                 versionCode = hello.versionCode,
                 lastSeen = System.currentTimeMillis(),
                 trusted = trusted,
@@ -227,8 +237,9 @@ class TransferServer(private val core: Core) {
             TransferService.acquire(core.context)
             active[peer.id] = wire
 
-            if (!trusted) {
-                // The pairing token proves the user saw the QR; remember the key.
+            if (!wasTrusted) {
+                // A valid pairing token or the user's approval just now; either
+                // way remember the key so the next contact needs no prompt.
                 core.trustPeer(peer.id, peer.name, hello.publicKey)
                 core.rotatePairingCode()
             }
