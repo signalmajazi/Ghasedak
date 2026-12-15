@@ -79,7 +79,7 @@ fun GroupsScreen(core: Core, onSendToGroup: (Group) -> Unit) {
 
     LazyColumn(
         Modifier.fillMaxSize().padding(horizontal = 18.dp),
-        contentPadding = PaddingValues(top = 8.dp, bottom = 110.dp)
+        contentPadding = PaddingValues(top = 8.dp, bottom = 16.dp)
     ) {
         item {
             Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {

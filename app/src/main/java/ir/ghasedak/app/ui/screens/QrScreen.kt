@@ -52,9 +52,8 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
     val code by core.pairingCode.collectAsStateWithLifecycle()
     var nonce by remember { mutableStateOf(0) }
 
-    // A fresh token each time the screen opens: a photographed QR stops
-    // working once it ages out instead of granting permanent access.
-    LaunchedEffect(Unit) { core.rotateToken() }
+    // The token is renewed from one button only (here or on the connect
+    // screen), so the code stays valid while the user walks between screens.
 
     val payloadText = remember(token, nonce, state.settings.deviceName, state.settings.privateMode) {
         core.json.encodeToString(
@@ -192,11 +191,6 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
                         Text("اشتراک", style = MaterialTheme.typography.labelLarge, color = c.text)
                     }
                 }
-            }
-
-            Spacer(Modifier.height(8.dp))
-            TextButton(onClick = { core.rotateToken(); nonce++ }) {
-                Text("ساختن کد تازه")
             }
 
             Spacer(Modifier.height(8.dp))

@@ -12,6 +12,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,11 +24,18 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Dialpad
+import androidx.compose.material.icons.rounded.QrCode
 import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -35,7 +43,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,13 +53,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -66,13 +78,26 @@ import ir.ghasedak.app.ui.components.GCard
 import ir.ghasedak.app.ui.theme.LocalG
 import kotlinx.coroutines.launch
 
+private enum class ConnectMode { SCAN, CODE, NEARBY }
+
+/**
+ * One place to make a connection: scan the other device's code, type its six
+ * digit code, or simply tap it in the nearby list. The device's own code is
+ * always visible here with a single button to renew it.
+ */
 @Composable
-fun ScanScreen(core: Core, onBack: () -> Unit, onPaired: (PeerDevice) -> Unit) {
+fun ScanScreen(
+    core: Core,
+    onBack: () -> Unit,
+    onPaired: (PeerDevice) -> Unit,
+    onShowQr: () -> Unit
+) {
     val c = LocalG.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
+    var mode by remember { mutableStateOf(ConnectMode.SCAN) }
     var granted by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -84,162 +109,368 @@ fun ScanScreen(core: Core, onBack: () -> Unit, onPaired: (PeerDevice) -> Unit) {
     var code by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
 
+    val myCode by core.pairingCode.collectAsStateWithLifecycle()
+    val peers by core.peers.collectAsStateWithLifecycle()
+
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { result -> granted = result }
 
     LaunchedEffect(Unit) {
+        core.rotateToken()
         if (!granted) permissionLauncher.launch(Manifest.permission.CAMERA)
     }
 
     Column(Modifier.fillMaxSize()) {
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onBack) { Icon(Icons.Rounded.ArrowBack, "بازگشت", tint = c.text) }
-            Text("اتصال", style = MaterialTheme.typography.headlineSmall, color = c.text)
-        }
-
-        Box(
-            Modifier
-                .padding(horizontal = 18.dp)
-                .fillMaxWidth()
-                .weight(1f)
-                .clip(RoundedCornerShape(26.dp))
-                .background(c.surfaceAlt),
-            contentAlignment = Alignment.Center
-        ) {
-            if (granted) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        val previewView = PreviewView(ctx).apply {
-                            scaleType = PreviewView.ScaleType.FILL_CENTER
-                        }
-                        val executor = ContextCompat.getMainExecutor(ctx)
-                        val future = ProcessCameraProvider.getInstance(ctx)
-                        future.addListener({
-                            runCatching {
-                                val provider = future.get()
-                                val preview = Preview.Builder().build().also {
-                                    it.setSurfaceProvider(previewView.surfaceProvider)
-                                }
-                                val analysis = ImageAnalysis.Builder()
-                                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                                    .build()
-                                analysis.setAnalyzer(executor) { proxy ->
-                                    if (!handled) {
-                                        val text = decodeQr(proxy)
-                                        if (text != null) {
-                                            val payload = core.parseQr(text)
-                                            if (payload != null && payload.id != core.deviceId) {
-                                                handled = true
-                                                val peer = core.peerFromQr(payload)
-                                                onPaired(peer)
-                                            } else if (payload == null) {
-                                                message = "این بارکد مربوط به قاصدک نیست"
-                                            }
-                                        }
-                                    }
-                                    proxy.close()
-                                }
-                                provider.unbindAll()
-                                provider.bindToLifecycle(
-                                    lifecycleOwner,
-                                    CameraSelector.DEFAULT_BACK_CAMERA,
-                                    preview,
-                                    analysis
-                                )
-                            }
-                        }, executor)
-                        previewView
-                    }
-                )
-                Box(
-                    Modifier
-                        .size(210.dp)
-                        .border(2.dp, Color.White.copy(alpha = 0.9f), RoundedCornerShape(24.dp))
-                )
-            } else {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
-                    Icon(Icons.Rounded.QrCodeScanner, null, tint = c.muted, modifier = Modifier.size(40.dp))
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        "برای اسکن بارکد به دوربین نیاز است",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = c.muted,
-                        textAlign = TextAlign.Center
-                    )
-                    TextButton(onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }) {
-                        Text("اجازهٔ دوربین")
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        Column(Modifier.padding(horizontal = 18.dp)) {
-            if (message != null) {
-                Text(message!!, style = MaterialTheme.typography.bodySmall, color = c.error)
-                Spacer(Modifier.height(8.dp))
-            }
-            GCard(padding = 14.dp) {
+            Column(Modifier.weight(1f)) {
+                Text("اتصال", style = MaterialTheme.typography.headlineSmall, color = c.text)
                 Text(
-                    "بارکد دستگاه مقابل را داخل کادر بگیر.",
-                    style = MaterialTheme.typography.bodySmall,
+                    "دستگاه مقابل را اسکن کن یا از لیست انتخاب کن",
+                    style = MaterialTheme.typography.labelSmall,
                     color = c.muted
                 )
-                Spacer(Modifier.height(10.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = code,
-                        onValueChange = { input ->
-                            code = input.filter { it.isDigit() }.take(6)
-                        },
-                        label = { Text("یا کد ۶ رقمی") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    TextButton(
-                        enabled = code.length == 6 && !searching,
-                        onClick = {
-                            searching = true
-                            message = null
-                            scope.launch {
-                                val peer = core.pairByCode(code)
-                                searching = false
-                                if (peer != null) onPaired(peer)
-                                else message = "دستگاهی با این کد روی شبکه پیدا نشد"
-                            }
+            }
+        }
+
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            ModeTab(
+                title = "اسکن",
+                icon = Icons.Rounded.QrCodeScanner,
+                active = mode == ConnectMode.SCAN,
+                modifier = Modifier.weight(1f)
+            ) { mode = ConnectMode.SCAN }
+            ModeTab(
+                title = "کد",
+                icon = Icons.Rounded.Dialpad,
+                active = mode == ConnectMode.CODE,
+                modifier = Modifier.weight(1f)
+            ) { mode = ConnectMode.CODE }
+            ModeTab(
+                title = "نزدیک",
+                icon = Icons.Rounded.Devices,
+                active = mode == ConnectMode.NEARBY,
+                modifier = Modifier.weight(1f)
+            ) { mode = ConnectMode.NEARBY }
+        }
+
+        Box(Modifier.weight(1f).padding(horizontal = 18.dp)) {
+            when (mode) {
+                ConnectMode.SCAN -> ScanPanel(
+                    core = core,
+                    granted = granted,
+                    lifecycleOwner = lifecycleOwner,
+                    onRequestPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
+                    onError = { message = it },
+                    onPeer = { peer ->
+                        if (!handled) {
+                            handled = true
+                            onPaired(peer)
                         }
-                    ) {
-                        Text(if (searching) "جست‌وجو…" else "اتصال")
                     }
+                )
+
+                ConnectMode.CODE -> CodePanel(
+                    code = code,
+                    searching = searching,
+                    onCodeChange = { code = it.filter { ch -> ch.isDigit() }.take(6) },
+                    onConnect = {
+                        searching = true
+                        message = null
+                        scope.launch {
+                            val peer = core.pairByCode(code)
+                            searching = false
+                            if (peer != null) onPaired(peer)
+                            else message = "دستگاهی با این کد پیدا نشد. مطمئن شو هر دو روی یک وای‌فای هستید."
+                        }
+                    }
+                )
+
+                ConnectMode.NEARBY -> NearbyPanel(
+                    peers = peers.values.toList(),
+                    onPeer = { peer ->
+                        message = null
+                        onPaired(peer)
+                    }
+                )
+            }
+        }
+
+        if (message != null) {
+            Text(
+                message!!,
+                style = MaterialTheme.typography.bodySmall,
+                color = c.error,
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp)
+            )
+        }
+
+        MyCodeCard(
+            code = myCode,
+            onClick = onShowQr,
+            onRefresh = { core.rotateToken(); message = null }
+        )
+    }
+}
+
+@Composable
+private fun ModeTab(
+    title: String,
+    icon: ImageVector,
+    active: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val c = LocalG.current
+    Row(
+        modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (active) c.primarySoft else c.surfaceAlt)
+            .clickable { onClick() }
+            .padding(vertical = 10.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, null, tint = if (active) c.primary else c.muted, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(
+            title,
+            style = MaterialTheme.typography.labelLarge,
+            color = if (active) c.primary else c.muted
+        )
+    }
+}
+
+@Composable
+private fun ScanPanel(
+    core: Core,
+    granted: Boolean,
+    lifecycleOwner: androidx.lifecycle.LifecycleOwner,
+    onRequestPermission: () -> Unit,
+    onError: (String) -> Unit,
+    onPeer: (PeerDevice) -> Unit
+) {
+    val c = LocalG.current
+    Box(
+        Modifier
+            .fillMaxSize()
+            .clip(RoundedCornerShape(26.dp))
+            .background(c.surfaceAlt),
+        contentAlignment = Alignment.Center
+    ) {
+        if (granted) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    val previewView = PreviewView(ctx).apply {
+                        scaleType = PreviewView.ScaleType.FILL_CENTER
+                    }
+                    val executor = ContextCompat.getMainExecutor(ctx)
+                    val future = ProcessCameraProvider.getInstance(ctx)
+                    future.addListener({
+                        runCatching {
+                            val provider = future.get()
+                            val preview = Preview.Builder().build().also {
+                                it.setSurfaceProvider(previewView.surfaceProvider)
+                            }
+                            val analysis = ImageAnalysis.Builder()
+                                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                .build()
+                            analysis.setAnalyzer(executor) { proxy ->
+                                val text = decodeQr(proxy)
+                                proxy.close()
+                                if (text == null) return@setAnalyzer
+                                val payload = core.parseQr(text)
+                                if (payload == null) {
+                                    onError("این بارکد مربوط به قاصدک نیست")
+                                } else if (payload.id != core.deviceId) {
+                                    onPeer(core.peerFromQr(payload))
+                                }
+                            }
+                            provider.unbindAll()
+                            provider.bindToLifecycle(
+                                lifecycleOwner,
+                                CameraSelector.DEFAULT_BACK_CAMERA,
+                                preview,
+                                analysis
+                            )
+                        }
+                    }, executor)
+                    previewView
                 }
-                if (searching) {
-                    Spacer(Modifier.height(6.dp))
+            )
+            Box(
+                Modifier
+                    .size(210.dp)
+                    .border(2.dp, Color.White.copy(alpha = 0.9f), RoundedCornerShape(24.dp))
+            )
+        } else {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.padding(24.dp)
+            ) {
+                Icon(Icons.Rounded.QrCodeScanner, null, tint = c.muted, modifier = Modifier.size(40.dp))
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "برای اسکن بارکد به دوربین نیاز است",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = c.muted,
+                    textAlign = TextAlign.Center
+                )
+                TextButton(onClick = onRequestPermission) { Text("اجازهٔ دوربین") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CodePanel(
+    code: String,
+    searching: Boolean,
+    onCodeChange: (String) -> Unit,
+    onConnect: () -> Unit
+) {
+    val c = LocalG.current
+    GCard(padding = 18.dp) {
+        Text(
+            "کدی که روی صفحهٔ دستگاه مقابل می‌بینی را وارد کن.",
+            style = MaterialTheme.typography.bodySmall,
+            color = c.muted
+        )
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(
+            value = code,
+            onValueChange = onCodeChange,
+            label = { Text("کد ۶ رقمی") },
+            placeholder = { Text("۱۲۳۴۵۶") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(12.dp))
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (code.length == 6 && !searching) c.primary else c.surfaceAlt)
+                .clickable(enabled = code.length == 6 && !searching) { onConnect() }
+                .padding(vertical = 12.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                if (searching) "در حال جست‌وجو…" else "اتصال",
+                style = MaterialTheme.typography.labelLarge,
+                color = if (code.length == 6 && !searching) c.onPrimary else c.muted
+            )
+        }
+    }
+}
+
+@Composable
+private fun NearbyPanel(peers: List<PeerDevice>, onPeer: (PeerDevice) -> Unit) {
+    val c = LocalG.current
+    if (peers.isEmpty()) {
+        GCard(padding = 6.dp) {
+            Column(
+                Modifier.fillMaxWidth().padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(Icons.Rounded.Devices, null, tint = c.muted, modifier = Modifier.size(36.dp))
+                Spacer(Modifier.height(10.dp))
+                Text("دستگاهی پیدا نشد", style = MaterialTheme.typography.titleSmall, color = c.text)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "روی هر دو گوشی وای‌فای روشن باشد، یا از تب «اسکن» استفاده کن.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = c.muted,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+        return
+    }
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        items(peers, key = { it.id }) { peer ->
+            GCard(padding = 12.dp, onClick = { onPeer(peer) }) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier.size(40.dp).clip(CircleShape).background(c.primarySoft),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            Fmt.fa(peer.name.take(1)),
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = c.primary
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            Fmt.fa(peer.name),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = c.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            Fmt.fa(peer.ip) + if (peer.trusted) " · مورد اعتماد" else "",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = c.muted
+                        )
+                    }
                     Text(
-                        "روی وای‌فای مشترک دنبال دستگاه می‌گردیم…",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = c.muted
+                        "اتصال",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = c.primary
                     )
                 }
             }
-            Spacer(Modifier.height(12.dp))
-            Text(
-                Fmt.fa("کد شما: ${core.pairingCode.value}"),
-                style = MaterialTheme.typography.labelMedium,
-                color = c.muted,
-                modifier = Modifier.fillMaxWidth(),
-                textAlign = TextAlign.Center
-            )
-            Spacer(Modifier.height(16.dp))
         }
+    }
+}
+
+/** Your own code, always one tap away so the other side can type it in. */
+@Composable
+private fun MyCodeCard(code: String, onClick: () -> Unit, onRefresh: () -> Unit) {
+    val c = LocalG.current
+    GCard(modifier = Modifier.padding(18.dp), padding = 14.dp) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).clickable { onClick() }) {
+                Text(
+                    "کد من برای دستگاه مقابل",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = c.muted
+                )
+                Text(
+                    Fmt.fa(code.chunked(3).joinToString(" ")),
+                    style = MaterialTheme.typography.headlineMedium.copy(
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 26.sp
+                    ),
+                    color = c.primary
+                )
+            }
+            IconButton(onClick = onClick) {
+                Icon(Icons.Rounded.QrCode, "نمایش بارکد", tint = c.primary)
+            }
+            IconButton(onClick = onRefresh) {
+                Icon(Icons.Rounded.Refresh, "کد تازه", tint = c.muted)
+            }
+        }
+        Spacer(Modifier.height(2.dp))
+        Text(
+            "برای کد تازه، دکمهٔ بازآوری را بزن.",
+            style = MaterialTheme.typography.labelSmall,
+            color = c.muted
+        )
     }
 }
 

@@ -112,7 +112,7 @@ fun TransfersScreen(core: Core) {
         } else {
             LazyColumn(
                 Modifier.fillMaxSize().padding(horizontal = 18.dp),
-                contentPadding = PaddingValues(bottom = 110.dp),
+                contentPadding = PaddingValues(bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(list, key = { it.id }) { item ->

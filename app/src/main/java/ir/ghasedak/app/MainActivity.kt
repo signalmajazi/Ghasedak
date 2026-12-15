@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -179,6 +180,7 @@ private fun AppRoot(core: Core) {
                     ScanScreen(
                         core = core,
                         onBack = { nav.popBackStack() },
+                        onShowQr = { nav.navigate("qr") },
                         onPaired = { peer ->
                             nav.navigate("send?peers=${peer.id}") {
                                 popUpTo("home")
@@ -311,7 +313,9 @@ private fun GhasedakBottomBar(current: String, onSelect: (String) -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 10.dp)
+            // Ride above the gesture/navigation bar instead of hiding behind it.
+            .navigationBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 8.dp)
             .clip(RoundedCornerShape(26.dp))
             .background(c.surface)
             .padding(horizontal = 6.dp, vertical = 6.dp),
