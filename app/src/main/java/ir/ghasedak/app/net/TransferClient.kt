@@ -251,7 +251,7 @@ class TransferClient(private val core: Core) {
      */
     private fun openSocket(peer: PeerDevice, timeoutMs: Int): Socket? {
         for (address in peer.addresses()) {
-            val candidate = Net.newSocket()
+            val candidate = Net.newSocket(address)
             try {
                 candidate.connect(InetSocketAddress(address, peer.port), timeoutMs)
                 candidate.tcpNoDelay = true
@@ -280,7 +280,7 @@ class TransferClient(private val core: Core) {
             var opened: Socket? = null
             var connectedPort = 0
             for (p in SERVER_PORT_FIRST..SERVER_PORT_LAST) {
-                val candidate = Net.newSocket()
+                val candidate = Net.newSocket(ownerIp)
                 try {
                     candidate.connect(InetSocketAddress(ownerIp, p), REGISTER_CONNECT_TIMEOUT_MS)
                     opened = candidate

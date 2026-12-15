@@ -41,7 +41,9 @@ data class WifiDirectState(
     /** True once this phone has reached the other one inside the group. */
     val registered: Boolean = false,
     /** This phone's own Wi-Fi Direct device address (goes into the QR code). */
-    val selfAddress: String = ""
+    val selfAddress: String = "",
+    /** This phone's Wi-Fi Direct device name (fallback when addresses differ). */
+    val selfName: String = ""
 )
 
 /**
@@ -168,10 +170,11 @@ class WifiDirect(context: Context) {
                 }
                 if (self != null) {
                     val address = self.deviceAddress?.takeIf { it.isNotBlank() } ?: _state.value.selfAddress
+                    val name = self.deviceName?.takeIf { it.isNotBlank() } ?: _state.value.selfName
                     val message = if (_state.value.message == null && self.status == WifiP2pDevice.CONNECTED) {
                         "به گروه وصل شد"
                     } else _state.value.message
-                    _state.value = _state.value.copy(selfAddress = address, message = message)
+                    _state.value = _state.value.copy(selfAddress = address, selfName = name, message = message)
                 }
             }
         }
@@ -225,21 +228,21 @@ class WifiDirect(context: Context) {
             return
         }
         if (!hasPermission(appContext)) return
+        val now = System.currentTimeMillis()
         if (st.groupFormed) {
+            // Already the host: nothing to do.
+            if (st.groupOwner) return
             // We are only a client in someone else's group; leave it so this
             // phone becomes the owner the scanner joins.
-            if (!st.groupOwner && !st.registered) {
-                groupAttemptAt = System.currentTimeMillis()
-                removeGroup()
-                handler.postDelayed({
-                    if (Net.wifiEnabled(appContext) && !_state.value.groupFormed) createGroup()
-                }, 1200)
-            }
+            if (st.registered) return
+            if (now - groupAttemptAt < 5000) return
+            groupAttemptAt = now
+            removeGroupThen(900) { if (!_state.value.groupFormed && Net.wifiEnabled(appContext)) createGroup() }
             return
         }
         // A createGroup that is already running must not be stacked up.
-        if (System.currentTimeMillis() - groupAttemptAt < 1200 && groupAttemptAt > 0) return
-        groupAttemptAt = System.currentTimeMillis()
+        if (now - groupAttemptAt < 3000 && groupAttemptAt > 0) return
+        groupAttemptAt = now
         groupAttempts = 0
         createGroup()
     }
@@ -280,8 +283,12 @@ class WifiDirect(context: Context) {
         runCatching {
             m.requestDeviceInfo(c) { device: WifiP2pDevice? ->
                 val address = device?.deviceAddress?.takeIf { it.isNotBlank() }
-                if (address != null && address != _state.value.selfAddress) {
-                    _state.value = _state.value.copy(selfAddress = address)
+                val name = device?.deviceName?.takeIf { it.isNotBlank() }
+                if (address != null || name != null) {
+                    _state.value = _state.value.copy(
+                        selfAddress = address ?: _state.value.selfAddress,
+                        selfName = name ?: _state.value.selfName
+                    )
                 }
             }
         }
@@ -394,6 +401,132 @@ class WifiDirect(context: Context) {
                 }
             })
         }
+    }
+
+    /**
+     * Sender side: joins the group the other phone owns (it showed the QR).
+     *
+     * The address from the QR code is tried first. When the system rejects it
+     * (busy radio, or the other phone reports a different P2P address because
+     * the vendor randomises it), Wi-Fi Direct discovery is used to look the
+     * phone up by name and the address reported by the system is used.
+     */
+    fun joinGroup(address: String, name: String = "", onResult: (Boolean) -> Unit = {}) {
+        if (!validateForConnect(onResult)) return
+        if (address.isBlank()) { onResult(false); return }
+        val st = _state.value
+        if (st.groupFormed && !st.registered) {
+            // A leftover group from an earlier attempt blocks a new connect.
+            removeGroupThen(800) { connectAttempt(address, name, 1, false, onResult) }
+        } else {
+            connectAttempt(address, name, 1, false, onResult)
+        }
+    }
+
+    private fun validateForConnect(onResult: (Boolean) -> Unit): Boolean {
+        if (manager == null) { onResult(false); return false }
+        if (ensureChannel() == null) { onResult(false); return false }
+        if (!Net.wifiEnabled(appContext)) {
+            _state.value = _state.value.copy(enabled = false, message = "وای‌فای خاموش است")
+            onResult(false)
+            return false
+        }
+        if (!hasPermission(appContext)) {
+            _state.value = _state.value.copy(message = "اجازهٔ «دستگاه‌های نزدیک» لازم است")
+            onResult(false)
+            return false
+        }
+        if (!_state.value.supported) return false
+        return true
+    }
+
+    private fun removeGroupThen(delayMs: Long, then: () -> Unit) {
+        val m = manager ?: return
+        val c = ensureChannel() ?: return
+        val run = Runnable { then() }
+        runCatching {
+            m.removeGroup(c, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() { handler.postDelayed(run, delayMs) }
+                override fun onFailure(reason: Int) { handler.postDelayed(run, delayMs) }
+            })
+        }.onFailure { handler.postDelayed(run, delayMs) }
+    }
+
+    private fun connectAttempt(
+        address: String,
+        name: String,
+        attempt: Int,
+        triedDiscovery: Boolean,
+        onResult: (Boolean) -> Unit
+    ) {
+        val m = manager ?: run { onResult(false); return }
+        val c = ensureChannel() ?: run { onResult(false); return }
+        if (!hasPermission(appContext)) { onResult(false); return }
+        runCatching {
+            val config = WifiP2pConfig().apply {
+                deviceAddress = address
+                wps.setup = WpsInfo.PBC
+                // The phone that showed the QR code owns the group (192.168.49.1);
+                // this phone joins as a client.
+                groupOwnerIntent = 0
+            }
+            m.connect(c, config, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    _state.value = _state.value.copy(message = "در حال اتصال…")
+                }
+
+                override fun onFailure(reason: Int) {
+                    if (reason == WifiP2pManager.P2P_UNSUPPORTED) {
+                        _state.value = _state.value.copy(message = failureText(reason))
+                        onResult(false)
+                        return
+                    }
+                    if (attempt < 3) {
+                        handler.postDelayed(
+                            { connectAttempt(address, name, attempt + 1, triedDiscovery, onResult) },
+                            1200
+                        )
+                    } else if (!triedDiscovery) {
+                        discoverFor(address, name, onResult)
+                    } else {
+                        _state.value = _state.value.copy(message = failureText(reason))
+                        onResult(false)
+                    }
+                }
+            })
+        }.onFailure {
+            _state.value = _state.value.copy(message = "خطای داخلی وای‌فای")
+            onResult(false)
+        }
+    }
+
+    /** Looks the other phone up with Wi-Fi Direct discovery and retries once. */
+    private fun discoverFor(address: String, name: String, onResult: (Boolean) -> Unit) {
+        val m = manager ?: run { onResult(false); return }
+        val c = ensureChannel() ?: run { onResult(false); return }
+        runCatching {
+            m.discoverPeers(c, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() = Unit
+                override fun onFailure(reason: Int) = Unit
+            })
+        }
+        handler.postDelayed({ requestPeers() }, 1500)
+        handler.postDelayed({
+            val peer = matchPeer(address, name)
+            if (peer != null && !peer.address.equals(address, ignoreCase = true)) {
+                connectAttempt(peer.address, name, 1, true, onResult)
+            } else {
+                onResult(false)
+            }
+        }, 5000)
+    }
+
+    private fun matchPeer(address: String, name: String): WifiDirectPeer? {
+        val list = _state.value.peers
+        list.firstOrNull { it.address.equals(address, ignoreCase = true) }?.let { return it }
+        if (name.isBlank()) return null
+        return list.firstOrNull { it.name.equals(name, ignoreCase = true) }
+            ?: list.firstOrNull { it.name.isNotBlank() && it.name.contains(name, ignoreCase = true) }
     }
 
     fun removeGroup() {

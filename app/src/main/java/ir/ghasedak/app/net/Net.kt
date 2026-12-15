@@ -35,9 +35,50 @@ object Net {
     @Volatile
     var boundNetwork: android.net.Network? = null
 
-    /** A fresh TCP socket pinned to [boundNetwork] when one is set. */
-    fun newSocket(): java.net.Socket {
-        val net = boundNetwork ?: return java.net.Socket()
+    /** Application context, set once by Core, so sockets can be pinned to the P2P link. */
+    @Volatile
+    var appContext: Context? = null
+
+    @Volatile
+    private var cachedP2p: android.net.Network? = null
+    @Volatile
+    private var cachedP2pAt = 0L
+
+    /**
+     * The Wi-Fi Direct network (192.168.49.0/24), when a group is running.
+     * Sockets created while the phone's default network is mobile data are
+     * tied to that network, so a plain socket could not reach the group owner
+     * even though the p2p interface is up. Pinning to this network fixes it.
+     */
+    fun p2pNetwork(): android.net.Network? {
+        val now = System.currentTimeMillis()
+        if (now - cachedP2pAt < 4000) return cachedP2p
+        cachedP2pAt = now
+        val ctx = appContext ?: return null
+        val found = runCatching {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return@runCatching null
+            cm.allNetworks?.firstOrNull { n ->
+                val lp = cm.getLinkProperties(n) ?: return@firstOrNull false
+                lp.linkAddresses.any { la ->
+                    val a = la.address
+                    a is Inet4Address && a.hostAddress?.let { isP2pAddress(it) } == true
+                }
+            }
+        }.getOrNull()
+        cachedP2p = found
+        return found
+    }
+
+    /**
+     * A fresh TCP socket for [target]. Pinned to the joined hotspot when one is
+     * held, or to the Wi-Fi Direct network when the target lives on the P2P
+     * subnet; otherwise a plain socket on the system default network.
+     */
+    fun newSocket(target: String? = null): java.net.Socket {
+        val net = boundNetwork
+            ?: target?.takeIf { it.isNotBlank() && isP2pAddress(it) }?.let { p2pNetwork() }
+        if (net == null) return java.net.Socket()
         return runCatching { net.socketFactory.createSocket() }.getOrNull() ?: java.net.Socket()
     }
 

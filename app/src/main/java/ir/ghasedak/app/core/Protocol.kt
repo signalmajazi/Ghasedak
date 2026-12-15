@@ -124,7 +124,13 @@ data class QrPayload(
     val ips: List<String> = emptyList(),
     /** Wi-Fi Direct device address, so a phone on mobile data can join directly. */
     val p2p: String = "",
+    /** Wi-Fi Direct device name, used when the address is randomised by the system. */
+    val pn: String = "",
     /** Temporary hotspot (backup link) name and password. */
     val hs: String = "",
-    val hp: String = ""
+    val hp: String = "",
+    /** Hotspot security: "wpa2", "wpa3" or "open". */
+    val hz: String = "",
+    /** Which direct link the other phone is actually offering: "p2p" or "hs". */
+    val link: String = ""
 )

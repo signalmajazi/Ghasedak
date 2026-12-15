@@ -91,28 +91,30 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
         }
     }
 
-    // Be ready to be joined straight away: open a Wi-Fi Direct group (primary)
-    // and a temporary local-only hotspot (backup) so the scanner can connect
-    // even when there is no router or internet.
-    LaunchedEffect(wifiOn, wd.supported, wd.groupFormed, wd.groupOwner, p2pGranted, hs.active) {
-        if (wifiOn && !(wd.groupFormed && wd.groupOwner) && !hs.active) {
-            core.prepareDirectLink()
+    // Be ready to be joined straight away. The setup is single-flight and
+    // opens exactly one link at a time: Wi-Fi Direct first (the SHAREit way),
+    // a temporary local-only hotspot only when a group cannot be created on
+    // this phone - both together used to cancel each other out.
+    LaunchedEffect(wifiOn, p2pGranted, wd.groupFormed, wd.groupOwner, hs.active) {
+        if (!wifiOn) return@LaunchedEffect
+        while (true) {
+            val wdState = core.wifiDirect.state.value
+            val hsState = core.hotspot.state.value
+            val ready = (wdState.groupFormed && wdState.groupOwner) || hsState.active
+            if (!ready) core.prepareDirectLink()
             delay(1500)
-            // The P2P service sometimes drops the "group formed" broadcast;
-            // a second look at the connection info covers that.
-            if (p2pGranted) core.wifiDirect.refreshGroup()
         }
     }
 
-    // Leaving the QR screen frees the temporary hotspot.
+    // Leaving the QR screen stops preparing a link and frees the hotspot.
     DisposableEffect(Unit) {
-        onDispose { core.stopHotspot() }
+        onDispose { core.stopDirectLink() }
     }
 
     val payloadText = remember(
         token, nonce, state.settings.deviceName, state.settings.privateMode,
-        wd.selfAddress, wd.groupFormed, wd.groupOwner, wd.ownerIp, wifiOn,
-        hs.active, hs.ssid, hs.passphrase
+        wd.selfAddress, wd.selfName, wd.groupFormed, wd.groupOwner, wd.ownerIp, wifiOn,
+        hs.active, hs.ssid, hs.passphrase, hs.security
     ) {
         core.json.encodeToString(
             ir.ghasedak.app.core.QrPayload.serializer(),
@@ -122,7 +124,8 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
     val bitmap = remember(payloadText) {
         Qr.encode(payloadText, 720)
     }
-    val directReady = (wd.supported && wd.groupFormed && wd.groupOwner) || hs.active
+    val p2pReady = wd.supported && wd.groupFormed && wd.groupOwner
+    val directReady = p2pReady || hs.active
     val link = lastLink
     val linkedRecently = link != null && link.incoming &&
         System.currentTimeMillis() - link.at < 120_000
@@ -277,9 +280,10 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
                     when {
                         !wifiOn -> "برای اتصال، وای‌فای را روشن کن"
                         wd.supported && !p2pGranted -> "این بارکد را دستگاه مقابل اسکن کند · برای اتصال بدون مودم اجازهٔ «دستگاه‌های نزدیک» را بده"
-                        directReady -> "آماده برای اتصال مستقیم (بدون مودم) · دستگاه مقابل بارکد را اسکن کند"
-                        hs.message != null -> hs.message!!
+                        p2pReady -> "آماده با وای‌فای دایرکت (بدون مودم) · دستگاه مقابل بارکد را اسکن کند"
+                        hs.active -> "آماده با شبکهٔ موقت (بدون مودم) · دستگاه مقابل بارکد را اسکن کند"
                         wd.supported -> "در حال آماده‌سازی اتصال مستقیم… چند لحظه صبر کن و بعد اسکن کن"
+                        hs.message != null -> hs.message!!
                         else -> "این بارکد را دستگاه مقابل اسکن کند"
                     },
                     style = MaterialTheme.typography.bodySmall,

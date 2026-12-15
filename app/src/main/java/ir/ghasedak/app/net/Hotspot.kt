@@ -20,6 +20,8 @@ data class HotspotState(
     val active: Boolean = false,
     val ssid: String = "",
     val passphrase: String = "",
+    /** "wpa2", "wpa3" or "open" - the sender has to build a matching request. */
+    val security: String = "wpa2",
     val message: String? = null
 )
 
@@ -46,6 +48,9 @@ class Hotspot(context: Context) {
     private var reservation: WifiManager.LocalOnlyHotspotReservation? = null
     private var joinCallback: ConnectivityManager.NetworkCallback? = null
     private var lastStartAt = 0L
+    private var startAttempts = 0
+    private var retryStart: Runnable? = null
+    private var starting = false
 
     private val _state = MutableStateFlow(HotspotState())
     val state: StateFlow<HotspotState> = _state.asStateFlow()
@@ -53,67 +58,110 @@ class Hotspot(context: Context) {
     /** Called on the main thread when the joined hotspot disappears. */
     var onJoinLost: (() -> Unit)? = null
 
-    /** Receiver side: opens the temporary hotspot (safe to call repeatedly). */
+    /**
+     * Receiver side: opens the temporary hotspot (safe to call repeatedly).
+     * While the request is in flight or the hotspot is up this does nothing.
+     */
     fun start(force: Boolean = false) {
-        if (reservation != null) return
+        if (reservation != null || starting) return
         if (!Net.wifiEnabled(appContext)) {
             _state.value = HotspotState(message = "وای‌فای خاموش است")
             return
         }
         if (!WifiDirect.hasPermission(appContext)) return
         val now = System.currentTimeMillis()
-        if (!force && lastStartAt > 0 && now - lastStartAt < 8000) return
+        if (!force && lastStartAt > 0 && now - lastStartAt < 3000) return
         lastStartAt = now
         val m = wifi ?: return
+        starting = true
         val cb = object : WifiManager.LocalOnlyHotspotCallback() {
             override fun onStarted(res: WifiManager.LocalOnlyHotspotReservation) {
+                starting = false
+                startAttempts = 0
                 reservation = res
-                val (ssid, pass) = readCredentials(res)
+                val (ssid, pass, security) = readCredentials(res)
                 if (ssid.isBlank()) {
                     runCatching { res.close() }
                     reservation = null
                     _state.value = HotspotState(message = "ساخت شبکهٔ موقت ناموفق بود")
                     return
                 }
-                _state.value = HotspotState(active = true, ssid = ssid, passphrase = pass)
+                _state.value = HotspotState(
+                    active = true,
+                    ssid = ssid,
+                    passphrase = pass,
+                    security = security
+                )
             }
 
             override fun onStopped() {
+                starting = false
                 reservation = null
                 _state.value = HotspotState()
             }
 
             override fun onFailed(reason: Int) {
+                starting = false
                 reservation = null
                 _state.value = HotspotState(message = failureText(reason))
+                // ERROR_NO_CHANNEL / ERROR_GENERIC are often transient right
+                // after the radio changed; one short retry usually succeeds.
+                if ((reason == 1 || reason == 2) && startAttempts < 3) {
+                    startAttempts += 1
+                    val run = Runnable {
+                        retryStart = null
+                        if (_state.value.active.not() && Net.wifiEnabled(appContext)) start(force = true)
+                    }
+                    retryStart?.let { main.removeCallbacks(it) }
+                    retryStart = run
+                    main.postDelayed(run, 1500L * startAttempts)
+                }
             }
         }
         runCatching { m.startLocalOnlyHotspot(cb, main) }
-            .onFailure { _state.value = HotspotState(message = "ساخت شبکهٔ موقت ممکن نشد") }
+            .onFailure {
+                starting = false
+                _state.value = HotspotState(message = "ساخت شبکهٔ موقت ممکن نشد")
+            }
     }
 
     /** Receiver side: closes the temporary hotspot. */
     fun stop() {
+        retryStart?.let { main.removeCallbacks(it) }
+        retryStart = null
+        startAttempts = 0
+        starting = false
         runCatching { reservation?.close() }
         reservation = null
         _state.value = HotspotState()
     }
 
     @Suppress("DEPRECATION")
-    private fun readCredentials(res: WifiManager.LocalOnlyHotspotReservation): Pair<String, String> {
+    private fun readCredentials(
+        res: WifiManager.LocalOnlyHotspotReservation
+    ): Triple<String, String, String> {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val cfg = runCatching { res.softApConfiguration }.getOrNull()
             if (cfg != null) {
                 val ssid = cfg.ssid.orEmpty().trim().trim('"')
                 val pass = cfg.passphrase.orEmpty().trim().trim('"')
-                if (ssid.isNotBlank()) return ssid to pass
+                // SoftApConfiguration security types (android.net.wifi.SoftApConfiguration):
+                // 0 = open, 1 = WPA2-PSK, 2 = WPA3-SAE (+ transition variants).
+                val type = runCatching { cfg.securityType }.getOrDefault(1)
+                val security = when (type) {
+                    0 -> "open"
+                    2 -> "wpa3"
+                    else -> "wpa2"
+                }
+                if (ssid.isNotBlank()) return Triple(ssid, pass, security)
             }
         }
         @Suppress("DEPRECATION")
         val legacy = runCatching { res.wifiConfiguration }.getOrNull()
         val ssid = legacy?.SSID.orEmpty().trim().trim('"')
         val pass = legacy?.preSharedKey.orEmpty().trim().trim('"')
-        return ssid to pass
+        val security = if (pass.isBlank()) "open" else "wpa2"
+        return Triple(ssid, pass, security)
     }
 
     // Codes from WifiManager.LocalOnlyHotspotCallback (not all are public API).
@@ -127,8 +175,17 @@ class Hotspot(context: Context) {
      * Sender side: asks Android to join the hotspot published in the QR code.
      * The system shows one confirmation ("connect to this network"); after the
      * user accepts, [onResult] receives the network and the receiver's address.
+     *
+     * The address is read from the link properties, which on many phones
+     * arrive a moment after "available"; we wait for them instead of giving
+     * up on the first look.
      */
-    fun join(ssid: String, passphrase: String, onResult: (Network?, String?) -> Unit) {
+    fun join(
+        ssid: String,
+        passphrase: String,
+        security: String = "wpa2",
+        onResult: (Network?, String?) -> Unit
+    ) {
         releaseJoin()
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             onResult(null, null)
@@ -144,7 +201,12 @@ class Hotspot(context: Context) {
         }
         val spec = runCatching {
             WifiNetworkSpecifier.Builder().setSsid(ssid).apply {
-                if (passphrase.isNotBlank()) setWpa2Passphrase(passphrase)
+                when {
+                    security == "open" || passphrase.isBlank() -> Unit
+                    security == "wpa3" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                        setWpa3Passphrase(passphrase)
+                    else -> setWpa2Passphrase(passphrase)
+                }
             }.build()
         }.getOrNull() ?: run {
             onResult(null, null)
@@ -156,19 +218,48 @@ class Hotspot(context: Context) {
             .setNetworkSpecifier(spec)
             .build()
         var answered = false
+
         val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
+            private fun finish(network: Network?, gateway: String?) {
                 if (answered) return
-                val gateway = gatewayOf(cm, network)
+                answered = true
                 if (gateway == null) {
-                    answered = true
                     if (joinCallback === this) joinCallback = null
                     runCatching { cm.unregisterNetworkCallback(this) }
-                    onResult(null, null)
+                }
+                onResult(network, gateway)
+            }
+
+            private fun awaitGateway(network: Network, tries: Int) {
+                if (answered) return
+                val gateway = gatewayOf(cm, network)
+                if (gateway != null) {
+                    finish(network, gateway)
                     return
                 }
-                answered = true
-                onResult(network, gateway)
+                if (tries >= 16) {
+                    finish(network, null)
+                    return
+                }
+                // Wait for the DHCP lease / routes to appear (up to ~4s).
+                main.postDelayed({
+                    try {
+                        awaitGateway(network, tries + 1)
+                    } catch (_: Exception) {
+                        finish(network, null)
+                    }
+                }, 250)
+            }
+
+            override fun onAvailable(network: Network) {
+                if (answered) return
+                awaitGateway(network, 0)
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
+                if (answered) return
+                val gateway = gatewayOf(cm, network)
+                if (gateway != null) finish(network, gateway)
             }
 
             override fun onUnavailable() {
