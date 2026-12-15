@@ -1,0 +1,122 @@
+package ir.ghasedak.app.data
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class Direction { OUT, IN }
+
+@Serializable
+enum class TransferStatus { QUEUED, WAITING_PEER, ACTIVE, DONE, FAILED, PAUSED, DECLINED }
+
+@Serializable
+data class TransferItem(
+    val id: String,
+    val direction: Direction,
+    val fileName: String,
+    val size: Long,
+    val bytesDone: Long = 0L,
+    val status: TransferStatus = TransferStatus.QUEUED,
+    val peerId: String = "",
+    val peerName: String = "",
+    val speed: Long = 0L,
+    val createdAt: Long = 0L,
+    val finishedAt: Long = 0L,
+    val error: String? = null,
+    val localPath: String? = null,
+    val contentUri: String? = null,
+    val groupId: String? = null,
+    val groupName: String? = null,
+    val mime: String = "",
+    val sha256: String? = null,
+    val kind: String = "file",
+    val channelId: String? = null
+) {
+    val progress: Float
+        get() = if (size <= 0) 0f else (bytesDone.toFloat() / size).coerceIn(0f, 1f)
+
+    val isFinished: Boolean
+        get() = status == TransferStatus.DONE || status == TransferStatus.FAILED ||
+            status == TransferStatus.DECLINED
+}
+
+@Serializable
+data class PeerDevice(
+    val id: String,
+    val name: String,
+    val ip: String,
+    val port: Int,
+    val versionCode: Int = 0,
+    val hidden: Boolean = false,
+    val lastSeen: Long = 0L,
+    val trusted: Boolean = false,
+    val fingerprint: String = "",
+    val platform: String = "android"
+)
+
+@Serializable
+data class Group(
+    val id: String,
+    val name: String,
+    val memberIds: List<String> = emptyList(),
+    val createdAt: Long = 0L,
+    val accent: Int = 0
+)
+
+@Serializable
+data class ChannelVersion(
+    val versionCode: Int,
+    val versionName: String,
+    val fileName: String,
+    val size: Long,
+    val sha256: String,
+    val changelog: String = "",
+    val path: String,
+    val createdAt: Long = 0L
+)
+
+@Serializable
+data class Channel(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val packageName: String = "",
+    val versions: List<ChannelVersion> = emptyList(),
+    val updatedAt: Long = 0L
+) {
+    val latest: ChannelVersion? get() = versions.maxByOrNull { it.versionCode }
+}
+
+@Serializable
+data class TrustedPeer(
+    val id: String,
+    val name: String,
+    val publicKey: String,
+    val addedAt: Long = 0L
+)
+
+@Serializable
+data class AppSettings(
+    val deviceName: String = "",
+    val privateMode: Boolean = false,
+    val autoAcceptTrusted: Boolean = true,
+    val themeMode: Int = 0, // 0 system, 1 light, 2 dark
+    val saveFolderUri: String? = null,
+    val autoClearDays: Int = 0,
+    val port: Int = 8787,
+    val receiveNotifications: Boolean = true,
+    val saveToMediaStore: Boolean = true
+)
+
+@Serializable
+data class PersistedState(
+    val groups: List<Group> = emptyList(),
+    val channels: List<Channel> = emptyList(),
+    val trusted: List<TrustedPeer> = emptyList(),
+    val blocked: List<String> = emptyList(),
+    val history: List<TransferItem> = emptyList(),
+    val settings: AppSettings = AppSettings(),
+    val deviceId: String = "",
+    val deviceName: String = "",
+    val privateKey: String = "",
+    val publicKey: String = ""
+)

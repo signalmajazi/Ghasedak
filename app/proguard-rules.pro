@@ -1,0 +1,3 @@
+-keep class ir.ghasedak.app.** { *; }
+-keepattributes *Annotation*, InnerClasses, Signature, EnclosingMethod
+-dontwarn org.bouncycastle.**

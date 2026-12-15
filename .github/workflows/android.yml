@@ -1,0 +1,59 @@
+name: Build Ghasedak APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      - name: Build release APK
+        run: |
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace \
+            -PappVersionCode=${{ github.run_number }} \
+            -PappVersionName=1.0.${{ github.run_number }}
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/release/app-release.apk \
+             out/ghasedak-1.0.${{ github.run_number }}.apk
+          ls -lh out
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghasedak-apk-${{ github.run_number }}
+          path: out/*.apk
+          retention-days: 30
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v1.0.${{ github.run_number }}" \
+            out/ghasedak-1.0.${{ github.run_number }}.apk \
+            --title "قاصدک 1.0.${{ github.run_number }}" \
+            --notes "نسخهٔ امضاشدهٔ قاصدک. با نصب روی یک گوشی می‌توانی از بخش «بروزرسانی» همین APK را برای بقیه بفرستی تا خودکار بروز شوند."

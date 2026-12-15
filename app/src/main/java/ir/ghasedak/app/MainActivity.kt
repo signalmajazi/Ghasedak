@@ -1,0 +1,313 @@
+package ir.ghasedak.app
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Upload
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import ir.ghasedak.app.core.Fmt
+import ir.ghasedak.app.data.Core
+import ir.ghasedak.app.ui.screens.GroupsScreen
+import ir.ghasedak.app.ui.screens.HomeScreen
+import ir.ghasedak.app.ui.screens.QrScreen
+import ir.ghasedak.app.ui.screens.ScanScreen
+import ir.ghasedak.app.ui.screens.SendScreen
+import ir.ghasedak.app.ui.screens.SettingsScreen
+import ir.ghasedak.app.ui.screens.TransfersScreen
+import ir.ghasedak.app.ui.screens.UpdatesScreen
+import ir.ghasedak.app.ui.theme.GhasedakTheme
+import ir.ghasedak.app.ui.theme.LocalG
+import ir.ghasedak.app.ui.theme.appBackgroundBrush
+import ir.ghasedak.app.util.ApkInstaller
+import java.io.File
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        val core = Core.init(applicationContext)
+        setContent {
+            val state by core.state.collectAsStateWithLifecycle()
+            GhasedakTheme(mode = state.settings.themeMode) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    AppRoot(core)
+                }
+            }
+        }
+    }
+}
+
+private data class Tab(val route: String, val label: String, val icon: ImageVector)
+
+private val tabs = listOf(
+    Tab("home", "خانه", Icons.Rounded.Home),
+    Tab("send", "ارسال", Icons.Rounded.Upload),
+    Tab("transfers", "انتقال‌ها", Icons.Rounded.SwapVert),
+    Tab("groups", "گروه‌ها", Icons.Rounded.Groups),
+    Tab("updates", "بروزرسانی", Icons.Rounded.SystemUpdate)
+)
+
+@Composable
+private fun AppRoot(core: Core) {
+    val nav = rememberNavController()
+    val backStack by nav.currentBackStackEntryAsState()
+    val route = backStack?.destination?.route ?: "home"
+    val showBar = tabs.any { it.route == route }
+    val snackbar = remember { SnackbarHostState() }
+
+    val requests by core.requests.collectAsStateWithLifecycle()
+    val install by core.pendingInstall.collectAsStateWithLifecycle()
+    val inbox by core.inbox.collectAsStateWithLifecycle()
+
+    LaunchedEffect(inbox.firstOrNull()?.id) {
+        val message = inbox.firstOrNull()
+        if (message != null && message.peerId != core.deviceId) {
+            snackbar.showSnackbar("متن از ${message.peerName}: ${message.text.take(60)}")
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(appBackgroundBrush())) {
+        Scaffold(
+            containerColor = Color.Transparent,
+            snackbarHost = { SnackbarHost(snackbar) },
+            bottomBar = {
+                if (showBar) {
+                    GhasedakBottomBar(current = route) { target ->
+                        nav.navigate(target) {
+                            launchSingleTop = true
+                            popUpTo("home") { saveState = true }
+                            restoreState = true
+                        }
+                    }
+                }
+            }
+        ) { padding ->
+            NavHost(
+                navController = nav,
+                startDestination = "home",
+                modifier = Modifier.padding(padding)
+            ) {
+                composable("home") {
+                    HomeScreen(
+                        core = core,
+                        onSend = { nav.navigate("send") },
+                        onScan = { nav.navigate("scan") },
+                        onShowQr = { nav.navigate("qr") },
+                        onTransfers = { nav.navigate("transfers") },
+                        onSettings = { nav.navigate("settings") },
+                        onPeers = { nav.navigate("send") }
+                    )
+                }
+                composable(
+                    route = "send?peers={peers}",
+                    arguments = listOf(navArgument("peers") { defaultValue = "" })
+                ) { entry ->
+                    val preset = entry.arguments?.getString("peers").orEmpty()
+                        .split(",").filter { it.isNotBlank() }
+                    SendScreen(
+                        core = core,
+                        presetPeerIds = preset,
+                        onSent = { nav.navigate("transfers") { popUpTo("home") } }
+                    )
+                }
+                composable("transfers") { TransfersScreen(core) }
+                composable("groups") {
+                    GroupsScreen(core) { group ->
+                        nav.navigate("send?peers=" + group.memberIds.joinToString(","))
+                    }
+                }
+                composable("updates") {
+                    UpdatesScreen(core, onNeedPeers = { nav.navigate("home") })
+                }
+                composable("settings") {
+                    SettingsScreen(
+                        core = core,
+                        onBack = { nav.popBackStack() },
+                        onScan = { nav.navigate("scan") }
+                    )
+                }
+                composable("scan") {
+                    ScanScreen(
+                        core = core,
+                        onBack = { nav.popBackStack() },
+                        onPaired = { peer ->
+                            nav.navigate("send?peers=${peer.id}") {
+                                popUpTo("home")
+                            }
+                        }
+                    )
+                }
+                composable("qr") {
+                    QrScreen(core = core, onBack = { nav.popBackStack() })
+                }
+            }
+        }
+    }
+
+    val request = requests.firstOrNull()
+    if (request != null) {
+        AlertDialog(
+            onDismissRequest = { core.answerRequest(request.id, false) },
+            title = { Text(if (request.update != null) "بروزرسانی رسید" else "درخواست دریافت") },
+            text = {
+                Column {
+                    Text(
+                        Fmt.fa("از ${request.peerName}"),
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    request.update?.let { update ->
+                        Text(
+                            Fmt.fa("نسخهٔ ${update.versionName} کانال ${update.channelName}"),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        if (update.changelog.isNotBlank()) {
+                            Text(update.changelog, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    request.files.take(4).forEach { file ->
+                        Text(
+                            Fmt.fa("${file.name} · ${Fmt.size(file.size)}"),
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (request.files.size > 4) {
+                        Text(Fmt.fa("و ${request.files.size - 4} فایل دیگر"))
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        Fmt.fa("حجم کل: ${Fmt.size(request.totalSize)}"),
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { core.answerRequest(request.id, true) }) { Text("قبول") }
+            },
+            dismissButton = {
+                TextButton(onClick = { core.answerRequest(request.id, false) }) { Text("رد") }
+            }
+        )
+    }
+
+    val pending = install
+    if (pending != null) {
+        AlertDialog(
+            onDismissRequest = { core.clearInstallOffer() },
+            title = { Text("نسخهٔ جدید قاصدک") },
+            text = {
+                Text(
+                    Fmt.fa(
+                        "نسخهٔ ${pending.versionCode} دریافت شد. برای نصب، اجازهٔ نصب بسته لازم است."
+                    )
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val file = File(pending.path)
+                    if (ApkInstaller.canInstall(core.context)) {
+                        ApkInstaller.install(core.context, file)
+                    } else {
+                        ApkInstaller.requestPermission(core.context)
+                    }
+                    core.clearInstallOffer()
+                }) { Text("نصب") }
+            },
+            dismissButton = {
+                TextButton(onClick = { core.clearInstallOffer() }) { Text("بعداً") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun GhasedakBottomBar(current: String, onSelect: (String) -> Unit) {
+    val c = LocalG.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .clip(RoundedCornerShape(26.dp))
+            .background(c.surface)
+            .padding(horizontal = 6.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        tabs.forEach { tab ->
+            val active = tab.route == current
+            Column(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(if (active) c.primarySoft else Color.Transparent)
+                    .clickable { onSelect(tab.route) }
+                    .padding(vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(
+                    tab.icon,
+                    tab.label,
+                    tint = if (active) c.primary else c.muted,
+                    modifier = Modifier.size(21.dp)
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    tab.label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (active) c.primary else c.muted,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ghasedak_bg">#EEF4FA</color>
+    <color name="ghasedak_bg_dark">#0B1418</color>
+    <color name="ghasedak_primary">#0E8F9B</color>
+    <color name="ic_launcher_background">#0E8F9B</color>
+</resources>
