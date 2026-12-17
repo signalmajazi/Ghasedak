@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.SignalCellularAlt
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Icon
@@ -64,6 +65,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import ir.ghasedak.app.R
 import ir.ghasedak.app.data.Core
+import ir.ghasedak.app.net.Net
 import ir.ghasedak.app.ui.components.GCard
 import ir.ghasedak.app.ui.theme.LocalG
 import ir.ghasedak.app.ui.theme.appBackgroundBrush
@@ -87,6 +89,7 @@ fun SetupGate(core: Core, content: @Composable () -> Unit) {
     var asked by remember { mutableStateOf(setOf<String>()) }
 
     val wifiOn = remember(tick) { isWifiOn(context) }
+    val mobileDataOn = remember(tick) { Net.mobileDataActive(context) }
     val items = remember(tick, asked) {
         specs.map { spec ->
             val granted = ContextCompat.checkSelfPermission(context, spec.permission) ==
@@ -132,8 +135,15 @@ fun SetupGate(core: Core, content: @Composable () -> Unit) {
 
     SetupScreen(
         wifiOn = wifiOn,
+        mobileDataOn = mobileDataOn,
         items = items,
-        onEnableWifi = { enableWifi(context) },
+        onEnableWifi = {
+            // With SIM internet on, the Internet panel has both switches
+            // (Wi-Fi and mobile data) in one place: one panel, fewer taps,
+            // and the checklist continues by itself.
+            if (mobileDataOn) Net.openInternetPanel(context) else enableWifi(context)
+        },
+        onDisableMobileData = { Net.openInternetPanel(context) },
         onRequestPermission = { item ->
             asked = asked + item.spec.permission
             runCatching { launcher.launch(item.spec.permission) }
@@ -146,8 +156,10 @@ fun SetupGate(core: Core, content: @Composable () -> Unit) {
 @Composable
 private fun SetupScreen(
     wifiOn: Boolean,
+    mobileDataOn: Boolean,
     items: List<PermissionItem>,
     onEnableWifi: () -> Unit,
+    onDisableMobileData: () -> Unit,
     onRequestPermission: (PermissionItem) -> Unit,
     onOpenSettings: () -> Unit,
     onSkip: () -> Unit
@@ -193,6 +205,8 @@ private fun SetupScreen(
                     icon = if (wifiOn) Icons.Rounded.Wifi else Icons.Rounded.WifiOff,
                     title = "وای‌فای",
                     subtitle = if (wifiOn) "روشن است"
+                    else if (mobileDataOn)
+                        "خاموش است؛ اینترنت سیم‌کارت را خاموش و وای‌فای را روشن کن تا خودکار وصل شوی"
                     else "خاموش است؛ برای پیدا کردن دستگاه مقابل و انتقال فایل باید روشن باشد",
                     done = wifiOn,
                     actionText = "روشن کردن",
@@ -200,6 +214,20 @@ private fun SetupScreen(
                 )
             }
             Spacer(Modifier.height(10.dp))
+
+            if (mobileDataOn) {
+                GCard(padding = 14.dp) {
+                    SetupRow(
+                        icon = Icons.Rounded.SignalCellularAlt,
+                        title = "اینترنت سیم‌کارت",
+                        subtitle = "روشن است و ممکن است جلوی کار کردن وای‌فای را بگیرد؛ خاموشش کن",
+                        done = false,
+                        actionText = "خاموش کردن",
+                        onAction = onDisableMobileData
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+            }
 
             items.forEach { item ->
                 GCard(padding = 14.dp) {

@@ -50,6 +50,26 @@ class TransferClient(private val core: Core) {
         groupName: String?,
         onProgress: (fileId: String, done: Long, speed: Long) -> Unit
     ): SendResult {
+        val first = sendOnce(peer, files, kind, update, groupId, groupName, onProgress, allowDelta = true)
+        // The receiver asked for just the changed blocks, but the patch did
+        // not apply (its saved older version was replaced or damaged). Send
+        // the whole file once so the update still arrives and installs.
+        if (update != null && first is SendResult.Failed && first.message == PATCH_FAILED) {
+            return sendOnce(peer, files, kind, update, groupId, groupName, onProgress, allowDelta = false)
+        }
+        return first
+    }
+
+    private suspend fun sendOnce(
+        peer: PeerDevice,
+        files: List<OutgoingFile>,
+        kind: String,
+        update: UpdateMeta?,
+        groupId: String?,
+        groupName: String?,
+        onProgress: (fileId: String, done: Long, speed: Long) -> Unit,
+        allowDelta: Boolean
+    ): SendResult {
         var socket: Socket? = null
         var wire: Wire? = null
         try {
@@ -110,7 +130,8 @@ class TransferClient(private val core: Core) {
                 kind = kind,
                 groupId = groupId,
                 groupName = groupName,
-                update = update
+                update = update,
+                noDelta = !allowDelta
             )
             wire.send(Msg.OFFER, json.encodeToString(Offer.serializer(), offer))
 
@@ -585,5 +606,8 @@ class TransferClient(private val core: Core) {
         private const val PAIRING_TIMEOUT_MS = 95_000
         private const val READ_TIMEOUT_MS = 120_000
         private const val MAX_ACK_BYTES = 64 * 1024
+
+        /** Server's FILE_ACK message when the delta patch did not apply. */
+        private const val PATCH_FAILED = "patch failed"
     }
 }

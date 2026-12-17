@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.Dialpad
 import androidx.compose.material.icons.rounded.QrCode
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SignalCellularAlt
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -48,6 +49,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -83,6 +85,7 @@ import ir.ghasedak.app.data.PeerDevice
 import ir.ghasedak.app.data.QrConnectResult
 import ir.ghasedak.app.net.Net
 import ir.ghasedak.app.net.WifiDirect
+import ir.ghasedak.app.net.WifiDirectPeer
 import ir.ghasedak.app.ui.components.GCard
 import ir.ghasedak.app.ui.theme.LocalG
 import kotlinx.coroutines.delay
@@ -123,9 +126,47 @@ fun ScanScreen(
     var p2pGranted by remember { mutableStateOf(WifiDirect.hasPermission(context)) }
     var cooldownId by remember { mutableStateOf("") }
     var cooldownUntil by remember { mutableStateOf(0L) }
+    var dataOn by remember { mutableStateOf(Net.mobileDataActive(context)) }
+    // Set when an attempt failed while SIM internet was on: the scanned code
+    // stays pending and the connection retries by itself once data goes off.
+    var awaitingDataOff by remember { mutableStateOf(false) }
+    var retryTick by remember { mutableIntStateOf(0) }
+    var autoWifiOpenedFor by remember { mutableStateOf("") }
+    var autoDataOpenedFor by remember { mutableStateOf("") }
 
     val myCode by core.pairingCode.collectAsStateWithLifecycle()
     val peers by core.peers.collectAsStateWithLifecycle()
+    val p2pNearby by core.p2pNearby.collectAsStateWithLifecycle()
+    val p2pState by core.wifiDirect.state.collectAsStateWithLifecycle()
+    var p2pConnecting by remember { mutableStateOf<String?>(null) }
+    val p2pDevices = p2pNearby.filter {
+        it.address.isNotBlank() &&
+            it.address != p2pState.selfAddress &&
+            !(it.name.isNotBlank() && it.name == p2pState.selfName)
+    }
+    // Tap on a Wi-Fi Direct device: join it, register with it and hand the
+    // connected peer to the rest of the app so sending can start right away.
+    val connectP2p: (WifiDirectPeer) -> Unit = { device ->
+        if (p2pConnecting == null) {
+            p2pConnecting = device.address
+            message = null
+            scope.launch {
+                val peer = try {
+                    core.connectP2pDevice(device.address, device.name)
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
+                p2pConnecting = null
+                if (peer != null) {
+                    onPaired(peer)
+                } else {
+                    message = "اتصال به ${device.name.ifBlank { "دستگاه مقابل" }} برقرار نشد. مطمئن شو روی گوشی مقابل هم قاصدک باز است و دوباره امتحان کن."
+                }
+            }
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -147,18 +188,44 @@ fun ScanScreen(
     }
 
     // Wi-Fi can be switched on from the quick panel; keep checking so the
-    // pending connection continues on its own the moment it turns on.
+    // pending connection continues on its own the moment it turns on. SIM
+    // internet is watched too: when it is on, the app can route everything
+    // over the local link and guide the user to switch it off with one tap.
     LaunchedEffect(Unit) {
         while (true) {
             wifiOn = Net.wifiEnabled(context)
             p2pGranted = WifiDirect.hasPermission(context)
+            dataOn = Net.mobileDataActive(context)
             delay(500)
         }
     }
 
-    LaunchedEffect(queued, wifiOn, p2pGranted) {
+    // A code was just scanned and the radio is off: open the right system
+    // panel straight away instead of waiting for a tap.
+    LaunchedEffect(queued, wifiOn) {
+        val payload = queued ?: return@LaunchedEffect
+        if (!wifiOn && autoWifiOpenedFor != payload.id) {
+            autoWifiOpenedFor = payload.id
+            if (dataOn) Net.openInternetPanel(context) else Net.openWifiPanel(context)
+        }
+    }
+
+    // The attempt failed while SIM internet was on: show the one-tap Internet
+    // panel right away. When the user switches data off, the effect below
+    // retries the connection by itself.
+    LaunchedEffect(awaitingDataOff, dataOn, queued) {
+        val payload = queued ?: return@LaunchedEffect
+        if (wifiOn && awaitingDataOff && dataOn && autoDataOpenedFor != payload.id) {
+            autoDataOpenedFor = payload.id
+            Net.openInternetPanel(context)
+        }
+    }
+
+    LaunchedEffect(queued, wifiOn, p2pGranted, dataOn, retryTick) {
         val payload = queued ?: return@LaunchedEffect
         if (!wifiOn) return@LaunchedEffect
+        if (awaitingDataOff && dataOn) return@LaunchedEffect
+        awaitingDataOff = false
         connectingTo = payload.name.ifBlank { "دستگاه مقابل" }
         message = null
         val result = try {
@@ -184,10 +251,18 @@ fun ScanScreen(
                 p2pLauncher.launch(WifiDirect.requiredPermission())
             }
             is QrConnectResult.Failed -> {
-                queued = null
-                message = result.message
-                cooldownId = payload.id
-                cooldownUntil = SystemClock.elapsedRealtime() + 4000
+                if (dataOn) {
+                    // SIM internet is the usual reason a local-only Wi-Fi link
+                    // fails on phones that prefer mobile data. Keep the code
+                    // pending and retry by itself the moment data is off.
+                    awaitingDataOff = true
+                    message = "اینترنت سیم‌کارت را خاموش کن؛ اتصال خودکار ادامه می‌یابد."
+                } else {
+                    queued = null
+                    message = result.message
+                    cooldownId = payload.id
+                    cooldownUntil = SystemClock.elapsedRealtime() + 4000
+                }
             }
         }
     }
@@ -238,6 +313,40 @@ fun ScanScreen(
             ) { mode = ConnectMode.DIRECT }
         }
 
+        if (dataOn) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp)
+                    .padding(bottom = 6.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(c.primarySoft)
+                    .clickable { Net.openInternetPanel(context) }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Rounded.SignalCellularAlt,
+                    null,
+                    tint = c.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "اینترنت سیم‌کارت روشن است؛ اگر اتصال برقرار نشد خاموشش کن",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = c.text,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "خاموش کردن",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = c.primary
+                )
+            }
+        }
+
         Box(Modifier.weight(1f).padding(horizontal = 18.dp)) {
             when (mode) {
                 ConnectMode.SCAN -> ScanPanel(
@@ -274,18 +383,25 @@ fun ScanScreen(
 
                 ConnectMode.NEARBY -> NearbyPanel(
                     peers = peers.values.toList(),
+                    p2pPeers = p2pDevices,
+                    connecting = p2pConnecting,
+                    p2pGranted = p2pGranted,
+                    onGrantP2p = { p2pLauncher.launch(WifiDirect.requiredPermission()) },
                     onPeer = { peer ->
                         message = null
                         onPaired(peer)
-                    }
+                    },
+                    onP2p = connectP2p
                 )
 
                 ConnectMode.DIRECT -> DirectPanel(
                     core = core,
+                    connecting = p2pConnecting,
                     onPeer = { peer ->
                         message = null
                         onPaired(peer)
-                    }
+                    },
+                    onP2p = connectP2p
                 )
             }
         }
@@ -340,18 +456,59 @@ fun ScanScreen(
                 }) { Text("انصراف") }
             }
         )
+        waiting != null && awaitingDataOff && dataOn && wifiOn -> AlertDialog(
+            onDismissRequest = { },
+            title = { Text("اینترنت سیم‌کارت روشن است") },
+            text = {
+                Column {
+                    Text(
+                        "اینترنت سیم‌کارت جلوی کار کردن وای‌فای را گرفته است. پنل اینترنت باز شد؛ " +
+                            "سوئیچ اینترنت سیم‌کارت را خاموش کن. به‌محض خاموش شدن، اتصال به «${waiting.name.ifBlank { "دستگاه مقابل" }}» خودکار انجام می‌شود."
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    TextButton(onClick = {
+                        awaitingDataOff = false
+                        retryTick++
+                    }) { Text("تلاش دوباره با همین وضعیت") }
+                    TextButton(onClick = {
+                        queued = null
+                        awaitingDataOff = false
+                        message = "اتصال لغو شد."
+                    }) { Text("انصراف", color = c.muted) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { Net.openInternetPanel(context) }) {
+                    Text("خاموش کردن اینترنت")
+                }
+            }
+        )
         waiting != null && !wifiOn -> AlertDialog(
             onDismissRequest = { queued = null },
-            title = { Text("وای‌فای خاموش است") },
+            title = {
+                Text(
+                    if (dataOn) "وای‌فای خاموش است و اینترنت سیم‌کارت روشن"
+                    else "وای‌فای خاموش است"
+                )
+            },
             text = {
                 Text(
-                    "برای اتصال به گوشی مقابل، وای‌فای باید روی هر دو گوشی روشن باشد. " +
-                        "وای‌فای را روشن کن؛ اتصال خودکار ادامه پیدا می‌کند."
+                    if (dataOn)
+                        "برای اتصال به گوشی مقابل، وای‌فای باید روی هر دو گوشی روشن باشد. " +
+                            "اینترنت سیم‌کارت را خاموش و وای‌فای را روشن کن؛ اتصال خودکار ادامه پیدا می‌کند."
+                    else
+                        "برای اتصال به گوشی مقابل، وای‌فای باید روی هر دو گوشی روشن باشد. " +
+                            "وای‌فای را روشن کن؛ اتصال خودکار ادامه پیدا می‌کند."
                 )
             },
             confirmButton = {
-                TextButton(onClick = { Net.openWifiPanel(context) }) {
-                    Text("روشن کردن وای‌فای")
+                TextButton(onClick = {
+                    if (dataOn) Net.openInternetPanel(context) else Net.openWifiPanel(context)
+                }) {
+                    Text(
+                        if (dataOn) "خاموش کردن اینترنت و روشن کردن وای‌فای"
+                        else "روشن کردن وای‌فای"
+                    )
                 }
             },
             dismissButton = {
@@ -516,9 +673,40 @@ private fun CodePanel(
 }
 
 @Composable
-private fun NearbyPanel(peers: List<PeerDevice>, onPeer: (PeerDevice) -> Unit) {
+private fun NearbyPanel(
+    peers: List<PeerDevice>,
+    p2pPeers: List<WifiDirectPeer>,
+    connecting: String?,
+    p2pGranted: Boolean,
+    onGrantP2p: () -> Unit,
+    onPeer: (PeerDevice) -> Unit,
+    onP2p: (WifiDirectPeer) -> Unit
+) {
     val c = LocalG.current
-    if (peers.isEmpty()) {
+    Column(Modifier.fillMaxSize()) {
+    if (!p2pGranted) {
+        GCard(padding = 16.dp) {
+            Text(
+                "برای پیدا کردن گوشی‌های اطراف بدون مودم و اینترنت، به قاصدک اجازهٔ دیدن دستگاه‌های نزدیک را بده.",
+                style = MaterialTheme.typography.bodySmall,
+                color = c.muted
+            )
+            Spacer(Modifier.height(12.dp))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(c.primary)
+                    .clickable { onGrantP2p() }
+                    .padding(vertical = 12.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("اجازه دادن", style = MaterialTheme.typography.labelLarge, color = c.onPrimary)
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+    }
+    if (peers.isEmpty() && p2pPeers.isEmpty()) {
         GCard(padding = 6.dp) {
             Column(
                 Modifier.fillMaxWidth().padding(20.dp),
@@ -529,17 +717,75 @@ private fun NearbyPanel(peers: List<PeerDevice>, onPeer: (PeerDevice) -> Unit) {
                 Text("دستگاهی پیدا نشد", style = MaterialTheme.typography.titleSmall, color = c.text)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "روی هر دو گوشی وای‌فای روشن باشد، یا از تب «اسکن» استفاده کن.",
+                    "روی گوشی مقابل هم قاصدک را باز کن؛ همین صفحه خودش گوشی‌های اطراف را پیدا می‌کند.",
                     style = MaterialTheme.typography.bodySmall,
                     color = c.muted,
                     textAlign = TextAlign.Center
                 )
             }
         }
-        return
-    }
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        items(peers, key = { it.id }) { peer ->
+    } else {
+    LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (p2pPeers.isNotEmpty()) {
+            item {
+                Text(
+                    "گوشی‌های اطراف (بدون مودم و اینترنت)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = c.muted
+                )
+            }
+            items(p2pPeers, key = { "p2p-${it.address}" }) { device ->
+                GCard(
+                    padding = 12.dp,
+                    onClick = { if (connecting == null) onP2p(device) }
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier.size(40.dp).clip(CircleShape).background(c.primarySoft),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Rounded.Wifi,
+                                null,
+                                tint = c.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                Fmt.ltr(device.name),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = c.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                if (connecting == device.address) "در حال اتصال…"
+                                else "وای‌فای دایرکت",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.muted
+                            )
+                        }
+                        Text(
+                            if (connecting == device.address) "…" else "اتصال",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (connecting == null) c.primary else c.muted
+                        )
+                    }
+                }
+            }
+        }
+        if (peers.isNotEmpty() && p2pPeers.isNotEmpty()) {
+            item {
+                Text(
+                    "روی همین وای‌فای",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = c.muted
+                )
+            }
+        }
+        items(peers, key = { "net-${it.id}" }) { peer ->
             GCard(padding = 12.dp, onClick = { onPeer(peer) }) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
@@ -576,6 +822,8 @@ private fun NearbyPanel(peers: List<PeerDevice>, onPeer: (PeerDevice) -> Unit) {
             }
         }
     }
+    }
+    }
 }
 
 /**
@@ -585,7 +833,12 @@ private fun NearbyPanel(peers: List<PeerDevice>, onPeer: (PeerDevice) -> Unit) {
  * and can be used to send in either direction.
  */
 @Composable
-private fun DirectPanel(core: Core, onPeer: (PeerDevice) -> Unit) {
+private fun DirectPanel(
+    core: Core,
+    connecting: String?,
+    onPeer: (PeerDevice) -> Unit,
+    onP2p: (WifiDirectPeer) -> Unit
+) {
     val c = LocalG.current
     val context = LocalContext.current
     val state by core.wifiDirect.state.collectAsStateWithLifecycle()
@@ -776,7 +1029,10 @@ private fun DirectPanel(core: Core, onPeer: (PeerDevice) -> Unit) {
                     Text(msg, style = MaterialTheme.typography.labelSmall, color = c.muted)
                 }
             }
-            if (state.peers.isEmpty()) {
+            val discovered = state.peers.filter {
+                it.address.isNotBlank() && it.address != state.selfAddress
+            }
+            if (discovered.isEmpty()) {
                 item {
                     GCard(padding = 16.dp) {
                         Text(
@@ -787,8 +1043,11 @@ private fun DirectPanel(core: Core, onPeer: (PeerDevice) -> Unit) {
                     }
                 }
             } else {
-                items(state.peers, key = { it.address }) { device ->
-                    GCard(padding = 12.dp, onClick = { core.wifiDirect.connect(device.address) }) {
+                items(discovered, key = { it.address }) { device ->
+                    GCard(
+                        padding = 12.dp,
+                        onClick = { if (connecting == null) onP2p(device) }
+                    ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Rounded.Devices, null, tint = c.primary, modifier = Modifier.size(20.dp))
                             Spacer(Modifier.width(10.dp))
@@ -807,9 +1066,11 @@ private fun DirectPanel(core: Core, onPeer: (PeerDevice) -> Unit) {
                                 )
                             }
                             Text(
-                                if (device.available) "اتصال" else "در دسترس نیست",
+                                if (device.available && connecting != device.address) "اتصال"
+                                else if (connecting == device.address) "در حال اتصال…"
+                                else "در دسترس نیست",
                                 style = MaterialTheme.typography.labelLarge,
-                                color = if (device.available) c.primary else c.muted
+                                color = if (device.available && connecting == null) c.primary else c.muted
                             )
                         }
                     }

@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.SignalCellularAlt
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -68,6 +69,7 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
     var wifiOn by remember { mutableStateOf(Net.wifiEnabled(core.context)) }
     var p2pGranted by remember { mutableStateOf(WifiDirect.hasPermission(core.context)) }
     var locationOn by remember { mutableStateOf(Net.locationEnabled(core.context)) }
+    var dataOn by remember { mutableStateOf(Net.mobileDataActive(core.context)) }
 
     val p2pLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -87,6 +89,7 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
             wifiOn = Net.wifiEnabled(core.context)
             p2pGranted = WifiDirect.hasPermission(core.context)
             locationOn = Net.locationEnabled(core.context)
+            dataOn = Net.mobileDataActive(core.context)
             delay(500)
         }
     }
@@ -168,6 +171,45 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
                 Spacer(Modifier.height(12.dp))
             }
 
+            if (wifiOn && dataOn) {
+                GCard(padding = 12.dp) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Rounded.SignalCellularAlt, null, tint = c.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.size(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "اینترنت سیم‌کارت روشن است",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = c.text
+                            )
+                            Text(
+                                "اتصال مستقیم خودکار برقرار می‌شود؛ اگر گوشی مقابل وصل نشد، اینترنت سیم‌کارت را خاموش کن.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = c.muted
+                            )
+                        }
+                        Spacer(Modifier.size(8.dp))
+                        Box(
+                            Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(c.primary)
+                                .clickable { Net.openInternetPanel(core.context) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                "خاموش کردن",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = c.onPrimary
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+            }
+
             if (!wifiOn) {
                 GCard(padding = 14.dp) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -183,7 +225,10 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
                                 color = c.text
                             )
                             Text(
-                                "برای اینکه گوشی مقابل بتواند این بارکد را اسکن کند و وصل شود، وای‌فای را روشن کن. به‌محض روشن شدن، بارکد خودش آماده می‌شود.",
+                                if (dataOn)
+                                    "اینترنت سیم‌کارت را خاموش و وای‌فای را روشن کن؛ به‌محض روشن شدن، بارکد خودش آماده می‌شود."
+                                else
+                                    "برای اینکه گوشی مقابل بتواند این بارکد را اسکن کند و وصل شود، وای‌فای را روشن کن. به‌محض روشن شدن، بارکد خودش آماده می‌شود.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = c.muted
                             )
@@ -195,12 +240,16 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
                             .background(c.primary)
-                            .clickable { Net.openWifiPanel(core.context) }
+                            .clickable {
+                                if (dataOn) Net.openInternetPanel(core.context)
+                                else Net.openWifiPanel(core.context)
+                            }
                             .padding(vertical = 12.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            "روشن کردن وای‌فای",
+                            if (dataOn) "خاموش کردن اینترنت و روشن کردن وای‌فای"
+                            else "روشن کردن وای‌فای",
                             style = MaterialTheme.typography.labelLarge,
                             color = c.onPrimary
                         )

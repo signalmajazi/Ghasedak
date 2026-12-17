@@ -3,7 +3,9 @@ package ir.ghasedak.app.net
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.provider.Settings
 import android.os.Build
@@ -54,8 +56,15 @@ object Net {
         val now = System.currentTimeMillis()
         if (now - cachedP2pAt < 4000) return cachedP2p
         cachedP2pAt = now
+        val found = findP2pNetwork()
+        cachedP2p = found
+        return found
+    }
+
+    /** Looks for the Wi-Fi Direct network right now, bypassing the short cache. */
+    private fun findP2pNetwork(): Network? {
         val ctx = appContext ?: return null
-        val found = runCatching {
+        return runCatching {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 ?: return@runCatching null
             cm.allNetworks?.firstOrNull { n ->
@@ -66,8 +75,193 @@ object Net {
                 }
             }
         }.getOrNull()
-        cachedP2p = found
-        return found
+    }
+
+    /**
+     * The local network that traffic to the other phone should leave through:
+     * the joined hotspot, the Wi-Fi Direct group, or a Wi-Fi LAN. Mobile data
+     * is never used, so SIM internet cannot hijack the transfer.
+     */
+    fun localNetwork(context: Context): Network? {
+        boundNetwork?.let { return it }
+        findP2pNetwork()?.let { return it }
+        heldWifiNetwork?.let { held ->
+            val stillUp = runCatching {
+                val cm = context.applicationContext
+                    .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.getNetworkCapabilities(held)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            }.getOrDefault(false)
+            if (stillUp) return held
+        }
+        val app = appContext ?: context.applicationContext
+        return runCatching {
+            val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return@runCatching null
+            cm.allNetworks?.firstOrNull { n ->
+                val caps = cm.getNetworkCapabilities(n) ?: return@firstOrNull false
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return@firstOrNull false
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@firstOrNull false
+                val lp = cm.getLinkProperties(n) ?: return@firstOrNull false
+                lp.linkAddresses.any { la ->
+                    val a = la.address
+                    a is Inet4Address && a.isSiteLocalAddress && !a.isLoopbackAddress
+                }
+            }
+        }.getOrNull()
+    }
+
+    @Volatile
+    private var boundProcessNetwork: Network? = null
+    @Volatile
+    private var processBound = false
+
+    /**
+     * Makes every socket this process opens (including the UDP discovery
+     * socket) prefer the local Wi-Fi / Wi-Fi Direct / hotspot network instead
+     * of mobile data. This is what keeps the link alive when SIM internet is
+     * on and the Wi-Fi has no internet: Android would otherwise pick the SIM.
+     */
+    fun bindProcessToLocalNetwork(context: Context) {
+        val app = appContext ?: context.applicationContext
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val target = localNetwork(app)
+        if (processBound && target == boundProcessNetwork) return
+        val ok = runCatching { cm.bindProcessToNetwork(target) }.isSuccess
+        if (ok) {
+            boundProcessNetwork = target
+            processBound = true
+        }
+    }
+
+    // ------------------------------------------------------------------ SIM data
+
+    /**
+     * True when the SIM's mobile data is on (a cellular data network is up),
+     * whether or not it is the default route. A normal app cannot switch
+     * mobile data off on its own; this is used to explain the interference
+     * and send the user to the one-tap system panel.
+     */
+    fun mobileDataActive(context: Context): Boolean = runCatching {
+        val cm = context.applicationContext
+            .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return@runCatching false
+        val networks = cm.allNetworks ?: return@runCatching false
+        networks.any { n ->
+            val caps = cm.getNetworkCapabilities(n) ?: return@any false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }
+    }.getOrDefault(false)
+
+    /**
+     * Opens the system "Internet" panel, which holds both the mobile-data and
+     * the Wi-Fi switches (Android 10+). One tap on the SIM switch and the app
+     * continues on its own. Older versions fall back to the wireless settings.
+     */
+    fun openInternetPanel(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val shown = runCatching {
+                context.startActivity(
+                    Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }.isSuccess
+            if (shown) return
+        }
+        val opened = runCatching {
+            context.startActivity(
+                Intent(Settings.ACTION_WIRELESS_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }.isSuccess
+        if (!opened) {
+            runCatching {
+                context.startActivity(
+                    Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+        }
+    }
+
+    // ------------------------------------------------------- keeping Wi-Fi up
+
+    @Volatile
+    private var heldWifiNetwork: Network? = null
+    private var wifiHoldCallback: ConnectivityManager.NetworkCallback? = null
+    private var wifiHoldContext: Context? = null
+
+    /**
+     * Android treats a Wi-Fi network without internet as "useless" when mobile
+     * data is on and quietly moves apps to the SIM. Asking the system for a
+     * Wi-Fi network that does not require the internet capability keeps the
+     * radio attached to the local-only Wi-Fi (shared LAN, a phone's hotspot,
+     * Wi-Fi Direct) so the two phones stay reachable even with data on.
+     */
+    fun holdLocalWifi(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val app = context.applicationContext
+        if (wifiHoldCallback != null) return
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val request = runCatching {
+            NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+        }.getOrNull() ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                heldWifiNetwork = network
+                bindProcessToLocalNetwork(app)
+            }
+
+            override fun onLost(network: Network) {
+                if (heldWifiNetwork == network) heldWifiNetwork = null
+            }
+
+            override fun onUnavailable() {
+                if (wifiHoldCallback === this) {
+                    wifiHoldCallback = null
+                    wifiHoldContext = null
+                }
+            }
+        }
+        val ok = runCatching { cm.requestNetwork(request, cb) }.isSuccess
+        if (ok) {
+            wifiHoldCallback = cb
+            wifiHoldContext = app
+        }
+    }
+
+    fun releaseLocalWifi() {
+        val cb = wifiHoldCallback ?: return
+        val ctx = wifiHoldContext
+        wifiHoldCallback = null
+        wifiHoldContext = null
+        heldWifiNetwork = null
+        runCatching {
+            val cm = ctx?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.unregisterNetworkCallback(cb)
+        }
+    }
+
+    /**
+     * Called periodically by the app: keeps the Wi-Fi hold in sync with the
+     * radio state and pins the process to the local network. Skipped while a
+     * Wi-Fi Direct group or a joined hotspot is already holding the radio, so
+     * the extra request cannot fight with them for the Wi-Fi interface.
+     */
+    fun syncLocalNetwork(context: Context) {
+        val app = appContext ?: context.applicationContext
+        if (!wifiEnabled(app)) {
+            releaseLocalWifi()
+            bindProcessToLocalNetwork(app)
+            return
+        }
+        val p2pUp = findP2pNetwork() != null
+        val hotspotHeld = boundNetwork != null
+        if (!p2pUp && !hotspotHeld) holdLocalWifi(app) else releaseLocalWifi()
+        bindProcessToLocalNetwork(app)
     }
 
     /**

@@ -378,8 +378,10 @@ class TransferServer(private val core: Core) {
         }
 
         // Update channel: if we hold an older build, ask for a delta instead.
+        // When the sender already tried a patch that did not apply, it asks
+        // for the whole file (noDelta) so the update still goes through.
         val update = offer.update
-        if (update != null) {
+        if (update != null && !offer.noDelta) {
             val existing = core.channel(update.channelId)?.latest
             val oldFile = existing?.let { File(it.path) }
             if (existing != null && oldFile != null && oldFile.exists() &&

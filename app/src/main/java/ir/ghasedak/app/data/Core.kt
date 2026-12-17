@@ -16,6 +16,7 @@ import ir.ghasedak.app.net.Hotspot
 import ir.ghasedak.app.net.Net
 import ir.ghasedak.app.net.TransferServer
 import ir.ghasedak.app.net.WifiDirect
+import ir.ghasedak.app.net.WifiDirectPeer
 import ir.ghasedak.app.security.AppLock
 import ir.ghasedak.app.transfer.TransferEngine
 import ir.ghasedak.app.util.Notify
@@ -93,6 +94,9 @@ class Core(val context: Context) {
         private const val P2P_LINK_TIMEOUT_MS = 35_000L
         private const val CONNECTED_KEEP_MS = 15 * 60 * 1000L
 
+        /** Fixed id of the built-in channel that carries قاصدک's own updates. */
+        const val APP_CHANNEL_ID = "ghasedak-app"
+
         @Volatile
         private var instance: Core? = null
 
@@ -144,6 +148,10 @@ class Core(val context: Context) {
 
     val peers = MutableStateFlow<Map<String, PeerDevice>>(emptyMap())
     val activeSessions = MutableStateFlow<Map<String, Int>>(emptyMap())
+
+    /** Wi-Fi Direct devices seen around us (no router needed). */
+    private val _p2pNearby = MutableStateFlow<List<WifiDirectPeer>>(emptyList())
+    val p2pNearby: StateFlow<List<WifiDirectPeer>> = _p2pNearby.asStateFlow()
 
     private val _transfers = MutableStateFlow<List<TransferItem>>(emptyList())
     val transfers: StateFlow<List<TransferItem>> = _transfers.asStateFlow()
@@ -307,6 +315,9 @@ class Core(val context: Context) {
     }
 
     private fun startInternal() {
+        // The updates section belongs to قاصدک itself: its channel always
+        // exists so a new build can be published from here in one tap.
+        runCatching { ensureAppChannel() }
         discovery = Discovery(
             context = context,
             localId = deviceId,
@@ -330,6 +341,9 @@ class Core(val context: Context) {
         // on Android, so the old code bound them inside Application.onCreate
         // and the swallows left the phone not listening and not discoverable.
         scope.launch(Dispatchers.IO) {
+            // Bind to the local Wi-Fi / Wi-Fi Direct / hotspot network before
+            // the sockets are created, so SIM internet cannot take them over.
+            runCatching { Net.syncLocalNetwork(context) }
             runCatching { server.start() }
             runCatching { discovery.start(scope) }
         }
@@ -337,21 +351,49 @@ class Core(val context: Context) {
         // Wi-Fi Direct is kept ready from launch. Once a group forms, the
         // non-owner calls the owner so both sides learn each other's address
         // and port; from then on sending works in both directions.
-        scope.launch(Dispatchers.IO) {
-            runCatching {
-                wifiDirect.onGroupFormed = { info, _ ->
-                    if (!info.isGroupOwner) {
-                        val ownerIp = info.groupOwnerAddress?.hostAddress ?: P2P_OWNER_IP
-                        scope.launch { registerWithGroupOwner(ownerIp) }
-                    } else {
-                        scope.launch(Dispatchers.IO) { discovery.announceNow() }
+        // Set before any group can form: this used to race with the first
+        // connection and the scan silently failed to register.
+        wifiDirect.onGroupFormed = { info, _ ->
+            Net.bindProcessToLocalNetwork(context)
+            if (!info.isGroupOwner) {
+                val ownerIp = info.groupOwnerAddress?.hostAddress ?: P2P_OWNER_IP
+                scope.launch { registerWithGroupOwner(ownerIp) }
+            } else {
+                scope.launch(Dispatchers.IO) { runCatching { discovery.announceNow() } }
+            }
+        }
+        wifiDirect.onGroupLost = {
+            wifiDirect.setMessage(null)
+            val link = pendingP2pLink
+            pendingP2pLink = null
+            link?.complete(null)
+            Net.bindProcessToLocalNetwork(context)
+        }
+        // Keep the nearby Wi-Fi Direct list fresh while the radio is usable:
+        // every phone with Ghasedak open shows up around us without a router.
+        scope.launch {
+            wifiDirect.state.collect { st -> _p2pNearby.value = st.peers }
+        }
+        scope.launch {
+            while (true) {
+                delay(4000)
+                runCatching {
+                    // Keep the app on the local Wi-Fi / Wi-Fi Direct / hotspot
+                    // network even when SIM internet is on and the Wi-Fi has no
+                    // internet: Android would otherwise move traffic to the SIM
+                    // and drop the local Wi-Fi as "useless".
+                    Net.syncLocalNetwork(context)
+                    if (!Net.wifiEnabled(context)) return@runCatching
+                    if (!WifiDirect.hasPermission(context)) return@runCatching
+                    if (Build.VERSION.SDK_INT < 33 && !Net.locationEnabled(context)) return@runCatching
+                    val st = wifiDirect.state.value
+                    if (!st.supported) return@runCatching
+                    if (st.groupFormed && st.groupOwner) return@runCatching
+                    if (pendingP2pLink != null || directSetupJob?.isActive == true) return@runCatching
+                    withContext(Dispatchers.Main) {
+                        runCatching { wifiDirect.refresh() }
+                        runCatching { wifiDirect.discover() }
                     }
-                }
-                wifiDirect.onGroupLost = {
-                    wifiDirect.setMessage(null)
-                    val link = pendingP2pLink
-                    pendingP2pLink = null
-                    link?.complete(null)
                 }
             }
         }
@@ -437,6 +479,8 @@ class Core(val context: Context) {
     fun stop() {
         if (!started) return
         started = false
+        runCatching { Net.releaseLocalWifi() }
+        runCatching { Net.boundNetwork = null }
         runCatching { discovery.stop() }
         runCatching { server.stop() }
         runCatching { engine.stop() }
@@ -578,9 +622,58 @@ class Core(val context: Context) {
 
     fun channel(id: String): Channel? = _state.value.channels.firstOrNull { it.id == id }
 
+    /** Built-in channel that carries قاصدک's own updates; created once, never deleted. */
+    fun ensureAppChannel(): Channel {
+        val existing = channel(APP_CHANNEL_ID)
+        if (existing != null) {
+            if (existing.packageName == context.packageName && existing.name.isNotBlank()) return existing
+            val fixed = existing.copy(
+                name = existing.name.ifBlank { "قاصدک" },
+                packageName = context.packageName,
+                updatedAt = System.currentTimeMillis()
+            )
+            mutateState { st ->
+                st.copy(channels = st.channels.map { if (it.id == fixed.id) fixed else it })
+            }
+            return fixed
+        }
+        val channel = Channel(
+            id = APP_CHANNEL_ID,
+            name = "قاصدک",
+            description = "بروزرسانی خود برنامهٔ قاصدک؛ فقط تغییرات نسخهٔ جدید منتقل می‌شود.",
+            packageName = context.packageName,
+            updatedAt = System.currentTimeMillis()
+        )
+        mutateState { it.copy(channels = listOf(channel) + it.channels) }
+        return channel
+    }
+
     fun deleteChannel(id: String) {
+        // The app's own update channel is part of the updates section.
+        if (id == APP_CHANNEL_ID) return
         mutateState { st -> st.copy(channels = st.channels.filterNot { it.id == id }) }
         runCatching { channelDir(id).deleteRecursively() }
+    }
+
+    /**
+     * Publishes the APK that is running right now on the app channel, so the
+     * other phones receive only the blocks that changed since their version.
+     */
+    fun publishInstalledApp(): ChannelVersion? {
+        val ch = ensureAppChannel()
+        val already = ch.versions.firstOrNull {
+            it.versionCode == BuildConfig.VERSION_CODE && File(it.path).exists()
+        }
+        if (already != null) return already
+        val apk = selfApk() ?: return null
+        val copy = importFromPath(ch.id, apk) ?: return null
+        return publishVersion(
+            ch.id,
+            copy,
+            BuildConfig.VERSION_CODE,
+            BuildConfig.VERSION_NAME,
+            "نسخهٔ نصب‌شده روی این گوشی"
+        )
     }
 
     fun channelDir(id: String): File = File(context.filesDir, "channels/$id").apply { mkdirs() }
@@ -647,9 +740,12 @@ class Core(val context: Context) {
     /** Applies a version that arrived from another device. */
     fun recordIncomingVersion(update: UpdateMeta, file: File) {
         val existing = channel(update.channelId)
+        val appUpdate = update.isAppUpdate || update.packageName == context.packageName ||
+            update.channelId == APP_CHANNEL_ID
         val channel = existing ?: Channel(
             id = update.channelId,
             name = update.channelName,
+            packageName = if (appUpdate) context.packageName else update.packageName,
             updatedAt = System.currentTimeMillis()
         )
         val version = ChannelVersion(
@@ -663,6 +759,11 @@ class Core(val context: Context) {
             createdAt = System.currentTimeMillis()
         )
         val merged = channel.copy(
+            packageName = when {
+                appUpdate -> context.packageName
+                channel.packageName.isNotBlank() -> channel.packageName
+                else -> update.packageName
+            },
             versions = (channel.versions.filterNot { it.versionCode == version.versionCode } + version)
                 .sortedByDescending { it.versionCode },
             updatedAt = System.currentTimeMillis()
@@ -886,11 +987,17 @@ class Core(val context: Context) {
         val hs = runCatching { hotspot.state.value }.getOrNull()
         val p2pReady = wd != null && wd.groupFormed && wd.groupOwner
         val hsReady = hs != null && hs.active
+        val p2pAddress = wd?.selfAddress.orEmpty()
+        // The P2P device name is filled in as soon as the nearby permission is
+        // granted, before the group exists. Putting it in the code lets the
+        // scanner find this phone by Wi-Fi Direct discovery even if it scans
+        // during the first second or the vendor hides the address.
+        val p2pName = wd?.selfName.orEmpty()
         // Only the link that is actually up is advertised, so the scanner
         // never spends time on a transport this phone is not offering.
         val link = when {
             hsReady -> "hs"
-            p2pReady -> "p2p"
+            p2pReady && (p2pAddress.isNotBlank() || p2pName.isNotBlank()) -> "p2p"
             else -> ""
         }
         val extras = if (p2pReady) {
@@ -910,8 +1017,8 @@ class Core(val context: Context) {
             fp = fingerprint,
             versionCode = BuildConfig.VERSION_CODE,
             ips = ips,
-            p2p = if (p2pReady) wd?.selfAddress.orEmpty() else "",
-            pn = if (p2pReady) wd?.selfName.orEmpty() else "",
+            p2p = if (p2pReady) p2pAddress else "",
+            pn = p2pName,
             hs = if (hsReady) hs?.ssid.orEmpty() else "",
             hp = if (hsReady) hs?.passphrase.orEmpty() else "",
             hz = if (hsReady) hs?.security.orEmpty() else "",
@@ -1123,6 +1230,7 @@ class Core(val context: Context) {
         hotspotNetwork = null
         hotspotGateway = ""
         if (old != null && Net.boundNetwork === old) Net.boundNetwork = null
+        Net.bindProcessToLocalNetwork(context)
     }
 
     /**
@@ -1190,11 +1298,19 @@ class Core(val context: Context) {
             }
         }
 
-        // 2) Primary direct link: join the other phone's Wi-Fi Direct group.
-        val wantsP2p = payload.p2p.isNotBlank() &&
-            (payload.link == "p2p" || payload.link.isBlank())
-        if (wantsP2p) {
-            if (!WifiDirect.hasPermission(context)) return QrConnectResult.NeedPermission
+        // 2) Every transport the code carries is tried, in order, no matter
+        //    what [QrPayload.link] said. The code may have been made a moment
+        //    before the other phone's group came up, so its label can be
+        //    stale; the fields themselves are what matter.
+        val canP2p = payload.p2p.isNotBlank() || payload.pn.isNotBlank()
+        val canHotspot = payload.hs.isNotBlank()
+        if ((canP2p || canHotspot) && !WifiDirect.hasPermission(context)) {
+            return QrConnectResult.NeedPermission
+        }
+
+        var triedP2p = false
+        if (canP2p) {
+            triedP2p = true
             val connected = tryP2p(payload)
             if (connected != null) {
                 markLinked(connected)
@@ -1204,11 +1320,12 @@ class Core(val context: Context) {
 
         // 3) Fallback link: join the temporary hotspot of the other phone.
         //    Android asks the user once; then both phones are on a private
-        //    local network with no internet and no router.
-        val wantsHotspot = payload.hs.isNotBlank() &&
-            (payload.link == "hs" || payload.link.isBlank())
-        if (wantsHotspot) {
-            if (!WifiDirect.hasPermission(context)) return QrConnectResult.NeedPermission
+        //    local network with no internet and no router. Tried after a
+        //    failed Wi-Fi Direct join too: the hotspot is usually right there.
+        var triedHotspot = false
+        if (canHotspot) {
+            if (triedP2p) delay(700)
+            triedHotspot = true
             val overHotspot = tryHotspot(payload)
             if (overHotspot != null) {
                 markLinked(overHotspot)
@@ -1219,16 +1336,16 @@ class Core(val context: Context) {
         val groupUp = runCatching { wifiDirect.state.value.groupFormed }.getOrDefault(false)
         return QrConnectResult.Failed(
             when {
-                payload.link == "hs" && payload.hs.isBlank() ->
+                !canP2p && !canHotspot && payload.link == "hs" ->
                     "گوشی مقابل هنوز شبکهٔ موقتش را آماده نکرده. چند لحظه صبر کن و دوباره اسکن کن."
-                payload.link == "p2p" && payload.p2p.isBlank() ->
+                !canP2p && !canHotspot && payload.link == "p2p" ->
                     "گوشی مقابل هنوز وای‌فای دایرکتش را آماده نکرده. چند لحظه صبر کن و دوباره اسکن کن."
                 groupUp ->
                     "به گوشی مقابل وصل شدی، ولی قاصدک آن جواب نداد. برنامهٔ قاصدک را روی گوشی مقابل باز کن و دوباره اسکن کن."
-                wantsP2p ->
-                    "به وای‌فای دایرکت گوشی مقابل وصل نشد. روی هر دو گوشی وای‌فای روشن باشد، صفحهٔ «بارکد من» روی گوشی مقابل باز باشد و دوباره اسکن کن."
-                wantsHotspot ->
+                triedHotspot ->
                     "به شبکهٔ موقت گوشی مقابل وصل نشد. در پنجره‌ای که اندروید باز می‌کند «اتصال» را بزن و دوباره اسکن کن."
+                triedP2p ->
+                    "به وای‌فای دایرکت گوشی مقابل وصل نشد. روی هر دو گوشی وای‌فای روشن باشد، صفحهٔ «بارکد من» روی گوشی مقابل باز باشد و دوباره اسکن کن."
                 else ->
                     "گوشی مقابل هنوز آمادهٔ اتصال مستقیم نشده. صفحهٔ «بارکد من» را روی آن باز کن، چند لحظه صبر کن و دوباره اسکن کن."
             }
@@ -1260,8 +1377,46 @@ class Core(val context: Context) {
                 if (pendingP2pLink === link) pendingP2pLink = null
                 if (connected == null) {
                     val up = runCatching { wifiDirect.state.value.groupFormed }.getOrDefault(false)
-                    if (!up) {
-                        withContext(Dispatchers.Main) { runCatching { wifiDirect.cancelConnect() } }
+                    withContext(Dispatchers.Main) {
+                        if (!up) runCatching { wifiDirect.cancelConnect() }
+                        else runCatching { wifiDirect.removeGroup() }
+                    }
+                }
+            }
+        }
+        return connected
+    }
+
+    /**
+     * Connects straight to a Wi-Fi Direct device found around us (Nearby /
+     * Direct tabs), no QR needed. The device owner gets one pairing prompt,
+     * or nothing at all when the two phones already trust each other.
+     */
+    suspend fun connectP2pDevice(address: String, name: String): PeerDevice? {
+        if (!Net.wifiEnabled(context)) return null
+        if (!WifiDirect.hasPermission(context)) return null
+        releaseHotspotJoin()
+        val link = CompletableDeferred<PeerDevice?>()
+        pendingP2pLink = link
+        // Empty token: the other phone asks its user once, or accepts silently
+        // when we are already trusted.
+        pendingP2pToken = ""
+        withContext(Dispatchers.Main) {
+            runCatching {
+                wifiDirect.joinGroup(address, name) { ok -> if (!ok) link.complete(null) }
+            }.onFailure { link.complete(null) }
+        }
+        var connected: PeerDevice? = null
+        try {
+            connected = withTimeoutOrNull(P2P_LINK_TIMEOUT_MS) { link.await() }
+        } finally {
+            withContext(NonCancellable) {
+                if (pendingP2pLink === link) pendingP2pLink = null
+                if (connected == null) {
+                    val up = runCatching { wifiDirect.state.value.groupFormed }.getOrDefault(false)
+                    withContext(Dispatchers.Main) {
+                        if (!up) runCatching { wifiDirect.cancelConnect() }
+                        else runCatching { wifiDirect.removeGroup() }
                     }
                 }
             }
@@ -1282,6 +1437,7 @@ class Core(val context: Context) {
         hotspotNetwork = network
         hotspotGateway = gateway
         Net.boundNetwork = network
+        Net.bindProcessToLocalNetwork(context)
         // The gateway is the phone that opened the hotspot; the addresses in
         // the code are tried as well because some phones report a different
         // gateway address.
@@ -1329,6 +1485,7 @@ class Core(val context: Context) {
         val fresh = peer.copy(lastSeen = System.currentTimeMillis(), trusted = true)
         peers.value = peers.value + (fresh.id to fresh)
         runCatching { discovery.inject(fresh) }
+        Net.bindProcessToLocalNetwork(context)
         announceLink(fresh.id, fresh.name, incoming = false)
     }
 

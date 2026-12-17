@@ -77,7 +77,9 @@ data class Offer(
     val kind: String = "file",
     val groupId: String? = null,
     val groupName: String? = null,
-    val update: UpdateMeta? = null
+    val update: UpdateMeta? = null,
+    /** The sender could not use a delta patch and asks for the whole file. */
+    val noDelta: Boolean = false
 )
 
 @Serializable

@@ -109,6 +109,9 @@ class TransferEngine(private val core: Core) {
     }
 
     fun enqueueUpdate(peer: PeerDevice, channel: Channel, version: ChannelVersion, file: File) {
+        // A phone that already has this build (or a newer one) does not need
+        // it again. Version 0 means unknown, so it is still tried.
+        if (peer.versionCode > 0 && peer.versionCode >= version.versionCode) return
         val id = UUID.randomUUID().toString().take(10)
         val isSelf = channel.packageName.isNotBlank() &&
             channel.packageName == core.context.packageName
@@ -208,10 +211,11 @@ class TransferEngine(private val core: Core) {
         val item = core.transferById(itemId) ?: return
         val peer = core.peers.value[item.peerId] ?: return
         if (item.direction != Direction.OUT) return
+        val isUpdate = item.kind == "update"
         val file = OutgoingFile(
             // Same id as the history entry, so a retry resumes the partial
             // file that is already on the receiver.
-            fileId = item.id,
+            fileId = if (isUpdate) (item.sha256 ?: "").take(24).ifBlank { item.id } else item.id,
             name = item.fileName,
             size = item.size,
             mime = item.mime,
@@ -225,14 +229,36 @@ class TransferEngine(private val core: Core) {
                 Job(
                     peer = peer,
                     files = listOf(file),
-                    kind = if (item.kind == "update") "update" else "file",
-                    update = null,
+                    kind = if (isUpdate) "update" else "file",
+                    // A retried update must stay an update on the receiver too,
+                    // otherwise it lands as a plain file and never installs.
+                    update = if (isUpdate) updateFor(item) else null,
                     groupId = item.groupId,
                     groupName = item.groupName,
                     itemIds = listOf(item.id)
                 )
             )
         }
+    }
+
+    /** Rebuilds the channel metadata for an update that is being retried. */
+    private fun updateFor(item: TransferItem): UpdateMeta? {
+        val channelId = item.channelId ?: return null
+        val channel = core.channel(channelId) ?: return null
+        val version = channel.versions.firstOrNull { it.sha256 == item.sha256 }
+            ?: channel.versions.firstOrNull { it.fileName == item.fileName }
+            ?: return null
+        return UpdateMeta(
+            channelId = channel.id,
+            channelName = channel.name,
+            versionCode = version.versionCode,
+            versionName = version.versionName,
+            changelog = version.changelog,
+            packageName = channel.packageName,
+            isAppUpdate = channel.packageName.isNotBlank() &&
+                channel.packageName == core.context.packageName,
+            sha256 = version.sha256
+        )
     }
 
     private suspend fun runJob(job: Job) {
