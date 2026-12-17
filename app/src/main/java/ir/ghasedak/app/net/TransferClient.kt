@@ -365,7 +365,8 @@ class TransferClient(private val core: Core) {
                 versionCode = ack.versionCode,
                 lastSeen = System.currentTimeMillis(),
                 trusted = true,
-                fingerprint = Crypto.fingerprint(ack.publicKey)
+                fingerprint = Crypto.fingerprint(ack.publicKey),
+                pairToken = token
             )
         } catch (_: Exception) {
             return null
@@ -437,7 +438,11 @@ class TransferClient(private val core: Core) {
                 versionCode = ack.versionCode,
                 lastSeen = System.currentTimeMillis(),
                 trusted = true,
-                fingerprint = Crypto.fingerprint(ack.publicKey)
+                fingerprint = Crypto.fingerprint(ack.publicKey),
+                pairToken = token.ifBlank { peer.pairToken },
+                altIps = (peer.altIps + listOfNotNull(peer.ip))
+                    .filter { it.isNotBlank() && it != "0.0.0.0" && it != ip }
+                    .distinct()
             )
         } catch (_: Exception) {
             return null
@@ -551,8 +556,13 @@ class TransferClient(private val core: Core) {
                 Msg.TEXT,
                 json.encodeToString(TextMsg.serializer(), TextMsg(text, System.currentTimeMillis()))
             )
-            runCatching { wire.receive() }
-            return true
+            // Only the receiver's positive acknowledgement counts as sent.
+            val reply = runCatching { wire.receive() }.getOrNull() ?: return false
+            if (reply.type != Msg.FILE_ACK) return false
+            val ackText = runCatching {
+                json.decodeFromString(FileAck.serializer(), reply.header)
+            }.getOrNull() ?: return false
+            return ackText.ok
         } catch (_: Exception) {
             return false
         } finally {

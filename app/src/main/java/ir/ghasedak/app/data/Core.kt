@@ -169,6 +169,15 @@ class Core(val context: Context) {
     private val _chat = MutableStateFlow<List<ChatMessage>>(emptyList())
     val chat: StateFlow<List<ChatMessage>> = _chat.asStateFlow()
 
+    /**
+     * Peer that sent the last chat message the user has not seen yet. The
+     * bottom bar shows a small dot while this is not blank and the chat tab
+     * clears it once that conversation is on screen.
+     */
+    private val _unreadChatPeer = MutableStateFlow("")
+    val unreadChatPeer: StateFlow<String> = _unreadChatPeer.asStateFlow()
+    private var chatVisiblePeer: String = ""
+
     /** How each connected peer is reachable ("wifi", "qr", "code", "p2p", "hotspot"). */
     private val _linkMethods = MutableStateFlow<Map<String, String>>(emptyMap())
     val linkMethods: StateFlow<Map<String, String>> = _linkMethods.asStateFlow()
@@ -419,11 +428,12 @@ class Core(val context: Context) {
             discovery.peers.collect { map ->
                 val merged = peers.value.toMutableMap()
                 map.forEach { (id, fresh) ->
-                    val known = merged[id]
-                    merged[id] = if (known == null) fresh else fresh.copy(
-                        trusted = fresh.trusted || known.trusted,
-                        pairToken = known.pairToken.ifBlank { fresh.pairToken }
-                    )
+                    // A UDP announcement only says "I am here". The address
+                    // and port learned from a real connection (QR, code,
+                    // hotspot, Wi-Fi Direct) stay first and every other
+                    // address is kept as a fallback, so a broadcast coming
+                    // from another interface can never break the way back.
+                    merged[id] = mergePeer(merged[id], fresh)
                 }
                 peers.value = merged
             }
@@ -1187,8 +1197,46 @@ class Core(val context: Context) {
             altIps = candidates.drop(1)
         )
         runCatching { discovery.inject(peer) }
-        peers.value = peers.value + (peer.id to peer)
+        peers.value = peers.value + (peer.id to mergePeer(peers.value[peer.id], peer))
         return peer
+    }
+
+    /**
+     * Combines what we knew about a device with a fresh sighting of it.
+     * Nothing reachable is ever thrown away: the address proven by a real
+     * connection stays first, every other address (QR, discovery on another
+     * interface, the previous one) stays as a fallback, and trust/pairing
+     * secrets survive repeated announcements.
+     */
+    private fun mergePeer(existing: PeerDevice?, incoming: PeerDevice): PeerDevice {
+        if (existing == null) return incoming
+        val incomingIp = incoming.ip.takeIf { it.isNotBlank() && it != "0.0.0.0" }
+        val existingIp = existing.ip.takeIf { it.isNotBlank() && it != "0.0.0.0" }
+        // An address that just answered on a real connection wins; otherwise
+        // keep the last verified one and treat the new sighting as fallback.
+        val primary = when {
+            incoming.trusted && incomingIp != null -> incomingIp
+            existing.trusted && existingIp != null -> existingIp
+            else -> incomingIp ?: existing.ip
+        }
+        val others = (listOfNotNull(incomingIp, existingIp) + existing.altIps + incoming.altIps)
+            .filter { it.isNotBlank() && it != "0.0.0.0" && it != primary }
+            .distinct()
+            .take(8)
+        val port = when {
+            incoming.port in 1024..65535 -> incoming.port
+            else -> existing.port
+        }
+        return incoming.copy(
+            ip = primary,
+            port = port,
+            altIps = others,
+            trusted = incoming.trusted || existing.trusted,
+            pairToken = incoming.pairToken.ifBlank { existing.pairToken },
+            fingerprint = incoming.fingerprint.ifBlank { existing.fingerprint },
+            versionCode = maxOf(incoming.versionCode, existing.versionCode),
+            lastSeen = maxOf(incoming.lastSeen, existing.lastSeen)
+        )
     }
 
     /**
@@ -1209,7 +1257,7 @@ class Core(val context: Context) {
         val current = peers.value[id]
         val fp = current?.fingerprint?.takeIf { it.isNotBlank() } ?: Crypto.fingerprint(publicKey)
         val known = _state.value.knownPeers.firstOrNull { it.id == id }
-        val updated = (current ?: PeerDevice(id = id, name = name, ip = ip, port = port)).copy(
+        val base = (current ?: PeerDevice(id = id, name = name, ip = ip, port = port)).copy(
             name = name.ifBlank { current?.name ?: name },
             ip = ip,
             port = port,
@@ -1217,6 +1265,13 @@ class Core(val context: Context) {
             trusted = true,
             fingerprint = fp,
             versionCode = versionCode.takeIf { it > 0 } ?: current?.versionCode ?: known?.versionCode ?: 0
+        )
+        val updated = base.copy(
+            altIps = (listOfNotNull(current?.ip) + (current?.altIps ?: emptyList()))
+                .filter { it.isNotBlank() && it != "0.0.0.0" && it != ip }
+                .distinct()
+                .take(8),
+            pairToken = current?.pairToken.orEmpty()
         )
         peers.value = peers.value + (id to updated)
         runCatching { discovery.inject(updated) }
@@ -1255,7 +1310,10 @@ class Core(val context: Context) {
             }
             if (owner != null) {
                 pendingP2pToken = ""
-                val fresh = owner.copy(lastSeen = System.currentTimeMillis(), trusted = true)
+                val fresh = mergePeer(
+                    peers.value[owner.id],
+                    owner.copy(lastSeen = System.currentTimeMillis(), trusted = true)
+                )
                 peers.value = peers.value + (fresh.id to fresh)
                 runCatching { discovery.inject(fresh) }
                 wifiDirect.markRegistered()
@@ -1621,7 +1679,10 @@ class Core(val context: Context) {
     }
 
     private fun markLinked(peer: PeerDevice, method: String = "qr") {
-        val fresh = peer.copy(lastSeen = System.currentTimeMillis(), trusted = true)
+        val fresh = mergePeer(
+            peers.value[peer.id],
+            peer.copy(lastSeen = System.currentTimeMillis(), trusted = true)
+        )
         peers.value = peers.value + (fresh.id to fresh)
         runCatching { discovery.inject(fresh) }
         Net.bindProcessToLocalNetwork(context)
@@ -1693,7 +1754,21 @@ class Core(val context: Context) {
 
     // ------------------------------------------------------------------ chat
 
-    fun addChat(peerId: String, peerName: String, fromMe: Boolean, text: String) {
+    /** Tells Core which chat conversation is on screen, so the tab dot clears there. */
+    fun setChatVisible(peerId: String) {
+        chatVisiblePeer = peerId
+        if (peerId.isNotBlank() && _unreadChatPeer.value == peerId) {
+            _unreadChatPeer.value = ""
+        }
+    }
+
+    fun addChat(
+        peerId: String,
+        peerName: String,
+        fromMe: Boolean,
+        text: String,
+        failed: Boolean = false
+    ) {
         val clean = text.trim()
         if (clean.isEmpty() || peerId.isBlank()) return
         val message = ChatMessage(
@@ -1702,14 +1777,21 @@ class Core(val context: Context) {
             peerName = peerName,
             fromMe = fromMe,
             text = clean,
-            at = System.currentTimeMillis()
+            at = System.currentTimeMillis(),
+            failed = failed
         )
         _chat.value = (_chat.value + message).takeLast(500)
+        // Incoming chat no longer interrupts with a popup; the «چت» tab gets
+        // a small dot instead, unless this exact conversation is open.
+        if (!fromMe && chatVisiblePeer != peerId) {
+            _unreadChatPeer.value = peerId
+        }
         schedulePersist()
     }
 
     fun clearChat(peerId: String) {
         _chat.value = _chat.value.filterNot { it.peerId == peerId }
+        if (_unreadChatPeer.value == peerId) _unreadChatPeer.value = ""
         schedulePersist()
     }
 

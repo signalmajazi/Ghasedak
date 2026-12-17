@@ -40,6 +40,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -90,9 +91,17 @@ fun ChatScreen(
     val chat by core.chat.collectAsStateWithLifecycle()
     val transfers by core.transfers.collectAsStateWithLifecycle()
 
-    var selectedId by remember { mutableStateOf(presetPeerId) }
+    var selectedId by remember {
+        mutableStateOf(presetPeerId.ifBlank { core.unreadChatPeer.value })
+    }
     LaunchedEffect(presetPeerId) {
         if (presetPeerId.isNotBlank()) selectedId = presetPeerId
+    }
+    // Opening a conversation clears its unread dot; leaving the screen stops
+    // marking messages as read.
+    DisposableEffect(selectedId) {
+        core.setChatVisible(selectedId)
+        onDispose { core.setChatVisible("") }
     }
     val peerList = peers.values.sortedWith(
         compareByDescending<PeerDevice> {
@@ -395,9 +404,11 @@ private fun TextBubble(message: ChatMessage, mine: Boolean) {
         )
         Spacer(Modifier.height(2.dp))
         Text(
-            (if (mine) "شما · " else "") + clock(message.at),
+            (if (mine) "شما · " else "") +
+                (if (message.failed) "ارسال نشد · " else "") +
+                clock(message.at),
             style = MaterialTheme.typography.labelSmall,
-            color = c.muted
+            color = if (message.failed) c.error else c.muted
         )
     }
 }

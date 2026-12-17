@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Chat
@@ -122,20 +123,13 @@ private fun AppRoot(core: Core) {
 
     val requests by core.requests.collectAsStateWithLifecycle()
     val install by core.pendingInstall.collectAsStateWithLifecycle()
-    val inbox by core.inbox.collectAsStateWithLifecycle()
+    val unreadChatPeer by core.unreadChatPeer.collectAsStateWithLifecycle()
     val pairRequests by core.pairRequests.collectAsStateWithLifecycle()
     val lastLink by core.lastLink.collectAsStateWithLifecycle()
     val transfers by core.transfers.collectAsStateWithLifecycle()
 
-    LaunchedEffect(inbox.firstOrNull()?.id) {
-        val message = inbox.firstOrNull()
-        if (message != null && message.peerId != core.deviceId) {
-            snackbar.showSnackbar(
-                "پیام جدید از ${message.peerName}: ${message.text.take(60)}",
-                duration = SnackbarDuration.Short
-            )
-        }
-    }
+    // A new chat message no longer interrupts with a popup: the «چت» tab gets
+    // a small dot instead, and opening that conversation clears it.
 
     // Both phones say "connected" as soon as the link is up: the scanner gets
     // "you connected to X", the scanned phone gets "X connected", and the
@@ -173,7 +167,10 @@ private fun AppRoot(core: Core) {
             snackbarHost = { SnackbarHost(snackbar) },
             bottomBar = {
                 if (showBar) {
-                    GhasedakBottomBar(current = baseRoute) { target ->
+                    GhasedakBottomBar(
+                        current = baseRoute,
+                        chatUnread = unreadChatPeer.isNotBlank()
+                    ) { target ->
                         // Always land on the tab itself and keep Home at the
                         // bottom of the stack, so Home is reachable from every
                         // screen (transfers, scan, settings, chat…).
@@ -394,7 +391,11 @@ private fun AppRoot(core: Core) {
 }
 
 @Composable
-private fun GhasedakBottomBar(current: String, onSelect: (String) -> Unit) {
+private fun GhasedakBottomBar(
+    current: String,
+    chatUnread: Boolean = false,
+    onSelect: (String) -> Unit
+) {
     val c = LocalG.current
     Row(
         Modifier
@@ -419,12 +420,22 @@ private fun GhasedakBottomBar(current: String, onSelect: (String) -> Unit) {
                     .padding(vertical = 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Icon(
-                    tab.icon,
-                    tab.label,
-                    tint = if (active) c.primary else c.muted,
-                    modifier = Modifier.size(21.dp)
-                )
+                Box(contentAlignment = Alignment.TopEnd) {
+                    Icon(
+                        tab.icon,
+                        tab.label,
+                        tint = if (active) c.primary else c.muted,
+                        modifier = Modifier.size(21.dp)
+                    )
+                    if (tab.route == "chat" && chatUnread) {
+                        Box(
+                            Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(c.error)
+                        )
+                    }
+                }
                 Spacer(Modifier.height(3.dp))
                 Text(
                     tab.label,

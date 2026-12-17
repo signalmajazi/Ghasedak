@@ -166,10 +166,15 @@ class TransferEngine(private val core: Core) {
 
     fun enqueueText(peer: PeerDevice, text: String) {
         scope.launch {
-            val ok = client.sendText(peer, text)
-            if (ok) {
-                core.addChat(peer.id, peer.name, fromMe = true, text = text)
+            var ok = client.sendText(peer, text)
+            if (!ok) {
+                // The device may have moved to another of its addresses; try
+                // once more with what Core knows right now before giving up.
+                val fresh = core.peers.value[peer.id]
+                if (fresh != null && fresh != peer) ok = client.sendText(fresh, text)
             }
+            // A failed line stays visible as «ارسال نشد» instead of vanishing.
+            core.addChat(peer.id, peer.name, fromMe = true, text = text, failed = !ok)
         }
     }
 

@@ -245,8 +245,9 @@ class TransferServer(private val core: Core) {
             // hello.port is the port the sender listens on; socket.port is
             // only this connection's ephemeral source port and would be dead
             // the moment the transfer ends.
+            val existing = core.peers.value[hello.id]
             val peerPort = hello.port.takeIf { it in 1024..65535 }
-                ?: core.peers.value[hello.id]?.port?.takeIf { it in 1024..65535 }
+                ?: existing?.port?.takeIf { it in 1024..65535 }
                 ?: DEFAULT_PORT
             val peer = PeerDevice(
                 id = hello.id,
@@ -256,7 +257,12 @@ class TransferServer(private val core: Core) {
                 versionCode = hello.versionCode,
                 lastSeen = System.currentTimeMillis(),
                 trusted = trusted,
-                fingerprint = Crypto.fingerprint(hello.publicKey)
+                fingerprint = Crypto.fingerprint(hello.publicKey),
+                pairToken = existing?.pairToken.orEmpty(),
+                altIps = ((existing?.altIps ?: emptyList()) + listOfNotNull(existing?.ip))
+                    .filter { it.isNotBlank() && it != "0.0.0.0" && it != address }
+                    .distinct()
+                    .take(8)
             )
             core.peers.value = core.peers.value + (peer.id to peer)
             core.sessionOpened(peer.id)
@@ -274,7 +280,7 @@ class TransferServer(private val core: Core) {
                 name = hello.name,
                 publicKey = hello.publicKey,
                 ip = address,
-                port = hello.port,
+                port = peerPort,
                 versionCode = hello.versionCode
             )
             if (hello.pair) {

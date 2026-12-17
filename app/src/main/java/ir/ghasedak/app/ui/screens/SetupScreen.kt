@@ -72,10 +72,10 @@ import ir.ghasedak.app.ui.theme.appBackgroundBrush
 import kotlinx.coroutines.delay
 
 /**
- * First screen of the app: a short checklist of everything sending and
- * receiving needs - Wi-Fi on and the runtime permissions granted - with one
- * button per item. The moment the checklist is complete the app enters by
- * itself, without an extra "continue" tap.
+ * First screen of the app, like ShareIt's "آماده سازی ها": only Wi-Fi needs
+ * to be on. Every permission is optional here — each screen asks for the one
+ * it needs when (and if) the user uses that feature — so nothing blocks
+ * entering the app.
  */
 @Composable
 fun SetupGate(core: Core, content: @Composable () -> Unit) {
@@ -84,8 +84,7 @@ fun SetupGate(core: Core, content: @Composable () -> Unit) {
     val specs = remember { requiredPermissionSpecs() }
 
     var tick by remember { mutableIntStateOf(0) }
-    var skipped by remember { mutableStateOf(false) }
-    var leftApp by remember { mutableStateOf(false) }
+    var entered by remember { mutableStateOf(false) }
     var asked by remember { mutableStateOf(setOf<String>()) }
 
     val wifiOn = remember(tick) { isWifiOn(context) }
@@ -101,34 +100,23 @@ fun SetupGate(core: Core, content: @Composable () -> Unit) {
             PermissionItem(spec, granted, needsSettings)
         }
     }
-    val allGranted = items.all { it.granted }
-    val ready = wifiOn && allGranted
 
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ -> tick++ }
 
-    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { leftApp = true }
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-        tick++
-        if (leftApp) {
-            leftApp = false
-            // Came back from Wi-Fi settings or app settings: ask again if
-            // something is still missing, even if the user skipped before.
-            if (!isReadyNow(context, specs)) skipped = false
-        }
-    }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { tick++ }
 
     // Poll while the checklist is on screen so toggling Wi-Fi in the quick
     // panel is picked up right away.
-    LaunchedEffect(ready, skipped) {
-        while (!ready && !skipped) {
-            delay(600)
+    LaunchedEffect(entered) {
+        while (!entered) {
+            delay(700)
             tick++
         }
     }
 
-    if (ready || skipped) {
+    if (entered) {
         content()
         return
     }
@@ -139,8 +127,7 @@ fun SetupGate(core: Core, content: @Composable () -> Unit) {
         items = items,
         onEnableWifi = {
             // With SIM internet on, the Internet panel has both switches
-            // (Wi-Fi and mobile data) in one place: one panel, fewer taps,
-            // and the checklist continues by itself.
+            // (Wi-Fi and mobile data) in one place: one panel, fewer taps.
             if (mobileDataOn) Net.openInternetPanel(context) else enableWifi(context)
         },
         onDisableMobileData = { Net.openInternetPanel(context) },
@@ -149,7 +136,7 @@ fun SetupGate(core: Core, content: @Composable () -> Unit) {
             runCatching { launcher.launch(item.spec.permission) }
         },
         onOpenSettings = { openAppSettings(context) },
-        onSkip = { skipped = true }
+        onContinue = { if (isWifiOn(context)) entered = true }
     )
 }
 
@@ -162,7 +149,7 @@ private fun SetupScreen(
     onDisableMobileData: () -> Unit,
     onRequestPermission: (PermissionItem) -> Unit,
     onOpenSettings: () -> Unit,
-    onSkip: () -> Unit
+    onContinue: () -> Unit
 ) {
     val c = LocalG.current
     Box(
@@ -186,14 +173,14 @@ private fun SetupScreen(
             )
             Spacer(Modifier.height(14.dp))
             Text(
-                "برای شروع، چند مورد را آماده کن",
+                "آماده‌سازی‌ها",
                 style = MaterialTheme.typography.headlineMedium,
                 color = c.text,
                 textAlign = TextAlign.Center
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                "وای‌فای را روشن کن و مجوزهای زیر را بده. به محض آماده شدن، خودکار وارد قاصدک می‌شوی.",
+                "فقط وای‌فای لازم است؛ بقیهٔ موارد اختیاری‌اند و هر وقت لازم شد از خودت پرسیده می‌شود.",
                 style = MaterialTheme.typography.bodySmall,
                 color = c.muted,
                 textAlign = TextAlign.Center
@@ -203,7 +190,7 @@ private fun SetupScreen(
             GCard(padding = 14.dp) {
                 SetupRow(
                     icon = if (wifiOn) Icons.Rounded.Wifi else Icons.Rounded.WifiOff,
-                    title = "وای‌فای",
+                    title = "وای‌فای (WLAN)",
                     subtitle = if (wifiOn) "روشن است"
                     else if (mobileDataOn)
                         "خاموش است؛ اینترنت سیم‌کارت را خاموش و وای‌فای را روشن کن تا خودکار وصل شوی"
@@ -229,6 +216,15 @@ private fun SetupScreen(
                 Spacer(Modifier.height(10.dp))
             }
 
+            Text(
+                "اختیاری — برای امکانات بیشتر",
+                style = MaterialTheme.typography.labelMedium,
+                color = c.muted,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 4.dp, top = 4.dp, bottom = 8.dp)
+            )
+
             items.forEach { item ->
                 GCard(padding = 14.dp) {
                     SetupRow(
@@ -236,7 +232,7 @@ private fun SetupScreen(
                         title = item.spec.title,
                         subtitle = if (item.granted) "داده شد" else item.spec.desc,
                         done = item.granted,
-                        actionText = if (item.needsSettings) "تنظیمات" else "اجازه دادن",
+                        actionText = if (item.needsSettings) "تنظیمات" else "باز کردن",
                         onAction = {
                             if (item.needsSettings) onOpenSettings() else onRequestPermission(item)
                         }
@@ -245,9 +241,39 @@ private fun SetupScreen(
                 Spacer(Modifier.height(10.dp))
             }
 
-            Spacer(Modifier.height(4.dp))
-            TextButton(onClick = onSkip) {
-                Text("فعلاً رد کن و وارد برنامه شو", color = c.muted)
+            Spacer(Modifier.height(8.dp))
+            if (wifiOn) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(c.primary)
+                        .clickable { onContinue() }
+                        .padding(vertical = 14.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "ادامه",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = c.onPrimary
+                    )
+                }
+            } else {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(c.surfaceAlt)
+                        .clickable { onEnableWifi() }
+                        .padding(vertical = 14.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "اول وای‌فای را روشن کن",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = c.primary
+                    )
+                }
             }
             Spacer(Modifier.height(20.dp))
         }

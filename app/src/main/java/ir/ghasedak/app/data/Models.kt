@@ -122,7 +122,9 @@ data class ChatMessage(
     val peerName: String = "",
     val fromMe: Boolean = false,
     val text: String = "",
-    val at: Long = 0L
+    val at: Long = 0L,
+    /** Outgoing text that could not be delivered (shown as "ارسال نشد"). */
+    val failed: Boolean = false
 )
 
 @Serializable
