@@ -155,7 +155,7 @@ class TransferEngine(private val core: Core) {
     }
 
     /** Blocking handshake used to find which device owns a pairing code. */
-    fun probe(peer: PeerDevice, code: String): Boolean = client.probe(peer, code)
+    fun probe(peer: PeerDevice, code: String): PeerDevice? = client.probe(peer, code)
 
     /** Blocking "I scanned your code" handshake; returns the reachable peer or null. */
     fun handshake(peer: PeerDevice, token: String): PeerDevice? = client.handshake(peer, token)
@@ -168,7 +168,7 @@ class TransferEngine(private val core: Core) {
         scope.launch {
             val ok = client.sendText(peer, text)
             if (ok) {
-                core.addInbox(core.deviceId, "شما", text)
+                core.addChat(peer.id, peer.name, fromMe = true, text = text)
             }
         }
     }

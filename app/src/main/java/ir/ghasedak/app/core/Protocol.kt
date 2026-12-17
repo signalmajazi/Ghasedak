@@ -32,7 +32,9 @@ data class Hello(
     /** Port this device listens on, so the other side can call back. */
     val port: Int = 0,
     /** True when this is the "I scanned your code" handshake. */
-    val pair: Boolean = false
+    val pair: Boolean = false,
+    /** How the link was made: "qr", "code", "p2p", "hotspot" or "wifi". */
+    val via: String = ""
 )
 
 @Serializable

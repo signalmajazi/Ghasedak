@@ -116,6 +116,16 @@ data class AppSettings(
 )
 
 @Serializable
+data class ChatMessage(
+    val id: String,
+    val peerId: String,
+    val peerName: String = "",
+    val fromMe: Boolean = false,
+    val text: String = "",
+    val at: Long = 0L
+)
+
+@Serializable
 data class PersistedState(
     val groups: List<Group> = emptyList(),
     val channels: List<Channel> = emptyList(),
@@ -123,6 +133,7 @@ data class PersistedState(
     val knownPeers: List<PeerDevice> = emptyList(),
     val blocked: List<String> = emptyList(),
     val history: List<TransferItem> = emptyList(),
+    val chat: List<ChatMessage> = emptyList(),
     val settings: AppSettings = AppSettings(),
     val deviceId: String = "",
     val deviceName: String = "",

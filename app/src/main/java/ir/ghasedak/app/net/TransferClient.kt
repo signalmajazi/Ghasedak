@@ -110,7 +110,8 @@ class TransferClient(private val core: Core) {
                 name = ack.name,
                 publicKey = ack.publicKey,
                 ip = s.inetAddress?.hostAddress ?: peer.ip,
-                port = ack.port.takeIf { it in 1024..65535 } ?: peer.port
+                port = ack.port.takeIf { it in 1024..65535 } ?: peer.port,
+                versionCode = ack.versionCode
             )
 
             val peerPublic = Crypto.decodePublic(ack.publicKey)
@@ -325,7 +326,8 @@ class TransferClient(private val core: Core) {
                 publicKey = core.publicKeyB64,
                 versionCode = BuildConfig.VERSION_CODE,
                 port = myPort,
-                pair = true
+                pair = true,
+                via = "p2p"
             )
             wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
             s.soTimeout = PAIRING_TIMEOUT_MS
@@ -352,7 +354,8 @@ class TransferClient(private val core: Core) {
                 name = ack.name,
                 publicKey = ack.publicKey,
                 ip = ownerIp,
-                port = serverPort
+                port = serverPort,
+                versionCode = ack.versionCode
             )
             return PeerDevice(
                 id = ack.id,
@@ -394,7 +397,8 @@ class TransferClient(private val core: Core) {
                 publicKey = core.publicKeyB64,
                 versionCode = BuildConfig.VERSION_CODE,
                 port = core.port,
-                pair = true
+                pair = true,
+                via = "qr"
             )
             wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
             s.soTimeout = PAIRING_TIMEOUT_MS
@@ -422,7 +426,8 @@ class TransferClient(private val core: Core) {
                 name = ack.name,
                 publicKey = ack.publicKey,
                 ip = ip,
-                port = serverPort
+                port = serverPort,
+                versionCode = ack.versionCode
             )
             return PeerDevice(
                 id = ack.id,
@@ -443,17 +448,22 @@ class TransferClient(private val core: Core) {
     }
 
     /**
-     * Blocking handshake that only asks "is this token accepted?".
-     * The peer answers quietly, so probing every nearby device does not
-     * bother anyone with a pairing prompt.
+     * Blocking handshake that asks "is this code yours?". The peer answers
+     * quietly, so trying every nearby device does not bother anyone with a
+     * pairing prompt. Returns the answering device (with the address and
+     * port it really answered on) or null.
      */
-    fun probe(peer: PeerDevice, token: String): Boolean {
+    fun probe(peer: PeerDevice, token: String): PeerDevice? {
         var socket: Socket? = null
         var wire: Wire? = null
         try {
-            if (peer.addresses().isEmpty() || peer.port <= 0) return false
-            val s = openSocket(peer, PROBE_TIMEOUT_MS) ?: return false
+            if (peer.addresses().isEmpty() || peer.port <= 0) return null
+            // Address-only probes come from the subnet sweep: hundreds of hosts
+            // are tried, so each one must fail fast.
+            val quick = peer.id.isBlank()
+            val s = openSocket(peer, if (quick) QUICK_PROBE_CONNECT_MS else PROBE_TIMEOUT_MS) ?: return null
             socket = s
+            s.soTimeout = if (quick) QUICK_PROBE_READ_MS else PROBE_TIMEOUT_MS
             wire = Wire(s.getInputStream(), s.getOutputStream())
             val hello = Hello(
                 id = core.deviceId,
@@ -462,25 +472,40 @@ class TransferClient(private val core: Core) {
                 publicKey = core.publicKeyB64,
                 versionCode = BuildConfig.VERSION_CODE,
                 probe = true,
-                port = core.port
+                port = core.port,
+                pair = true,
+                via = "code"
             )
             wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
-            val ackRaw = wire.readRaw() ?: return false
-            if (ackRaw.size > MAX_ACK_BYTES) return false
+            val ackRaw = wire.readRaw() ?: return null
+            if (ackRaw.size > MAX_ACK_BYTES) return null
             val ack = runCatching {
                 json.decodeFromString(HelloAck.serializer(), String(ackRaw, Charsets.UTF_8))
-            }.getOrNull() ?: return false
-            if (!ack.ok || ack.publicKey.isBlank()) return false
+            }.getOrNull() ?: return null
+            if (!ack.ok || ack.publicKey.isBlank() || ack.id.isBlank()) return null
+            val ip = s.inetAddress?.hostAddress ?: peer.ip
+            val serverPort = ack.port.takeIf { it in 1024..65535 } ?: peer.port
             core.rememberPeerAddress(
                 id = ack.id,
                 name = ack.name,
                 publicKey = ack.publicKey,
-                ip = s.inetAddress?.hostAddress ?: peer.ip,
-                port = ack.port.takeIf { it in 1024..65535 } ?: peer.port
+                ip = ip,
+                port = serverPort,
+                versionCode = ack.versionCode
             )
-            return true
+            return PeerDevice(
+                id = ack.id,
+                name = ack.name,
+                ip = ip,
+                port = serverPort,
+                versionCode = ack.versionCode,
+                lastSeen = System.currentTimeMillis(),
+                trusted = true,
+                fingerprint = Crypto.fingerprint(ack.publicKey),
+                pairToken = token
+            )
         } catch (_: Exception) {
-            return false
+            return null
         } finally {
             runCatching { wire?.close() }
             runCatching { socket?.close() }
@@ -514,7 +539,8 @@ class TransferClient(private val core: Core) {
                 name = ack.name,
                 publicKey = ack.publicKey,
                 ip = s.inetAddress?.hostAddress ?: peer.ip,
-                port = ack.port.takeIf { it in 1024..65535 } ?: peer.port
+                port = ack.port.takeIf { it in 1024..65535 } ?: peer.port,
+                versionCode = ack.versionCode
             )
             val salt = Crypto.sha256(listOf(core.deviceId, ack.id).sorted().joinToString("|"))
                 .toByteArray(Charsets.UTF_8)
@@ -600,6 +626,8 @@ class TransferClient(private val core: Core) {
     companion object {
         private const val CONNECT_TIMEOUT_MS = 2500
         private const val PROBE_TIMEOUT_MS = 1500
+        private const val QUICK_PROBE_CONNECT_MS = 300
+        private const val QUICK_PROBE_READ_MS = 900
         private const val REGISTER_CONNECT_TIMEOUT_MS = 1200
         private const val SERVER_PORT_FIRST = 8787
         private const val SERVER_PORT_LAST = 8807

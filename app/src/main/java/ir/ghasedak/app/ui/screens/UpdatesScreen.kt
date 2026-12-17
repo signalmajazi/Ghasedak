@@ -42,6 +42,7 @@ import ir.ghasedak.app.BuildConfig
 import ir.ghasedak.app.core.Fmt
 import ir.ghasedak.app.data.ChannelVersion
 import ir.ghasedak.app.data.Core
+import ir.ghasedak.app.data.PeerDevice
 import ir.ghasedak.app.ui.components.BigActionButton
 import ir.ghasedak.app.ui.components.EmptyState
 import ir.ghasedak.app.ui.components.GCard
@@ -220,6 +221,52 @@ fun UpdatesScreen(core: Core, onNeedPeers: () -> Unit) {
             }
 
             item {
+                SectionHeader(title = "گوشی‌های اطراف", icon = Icons.Rounded.SystemUpdate)
+            }
+
+            val peerList = peers.values.sortedBy { it.name }
+            if (peerList.isEmpty()) {
+                item {
+                    GCard(padding = 12.dp) {
+                        Text(
+                            "هنوز گوشی‌ای پیدا نشده. روی هر دو گوشی وای‌فای روشن باشد تا اینجا بیایند.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.muted
+                        )
+                    }
+                    Spacer(Modifier.height(16.dp))
+                }
+            } else {
+                items(peerList, key = { it.id }) { peer ->
+                    PeerUpdateRow(
+                        peer = peer,
+                        installedCode = installedCode,
+                        busy = busy,
+                        onUpdate = {
+                            if (!busy) {
+                                busy = true
+                                notice = null
+                                scope.launch {
+                                    val v = withContext(Dispatchers.IO) { core.publishInstalledApp() }
+                                    if (v == null) {
+                                        busy = false
+                                        notice = "فایل برنامه پیدا نشد؛ دوباره امتحان کن."
+                                        return@launch
+                                    }
+                                    val fresh = core.peers.value.values.firstOrNull { it.id == peer.id } ?: peer
+                                    core.sendChannelVersion(channel.id, listOf(fresh))
+                                    busy = false
+                                    notice = Fmt.fa("بروزرسانی برای «${peer.name}» فرستاده شد.")
+                                }
+                            }
+                        }
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
+                item { Spacer(Modifier.height(8.dp)) }
+            }
+
+            item {
                 SectionHeader(title = "نسخه‌ها", icon = Icons.Rounded.SystemUpdate)
             }
 
@@ -246,8 +293,8 @@ fun UpdatesScreen(core: Core, onNeedPeers: () -> Unit) {
 
         Box(Modifier.padding(start = 18.dp, end = 18.dp, bottom = 18.dp)) {
             BigActionButton(
-                text = if (targets == 0) "دستگاه قدیمی‌تری نزدیک نیست"
-                else Fmt.fa("ارسال بروزرسانی به $targets دستگاه"),
+                text = if (targets == 0) "همهٔ گوشی‌های اطراف به‌روزند"
+                else Fmt.fa("بروزرسانی کنید — ارسال به $targets دستگاه"),
                 icon = Icons.Rounded.SystemUpdate,
                 enabled = targets > 0 && !busy,
                 onClick = {
@@ -276,6 +323,59 @@ fun UpdatesScreen(core: Core, onNeedPeers: () -> Unit) {
                     }
                 }
             )
+        }
+    }
+}
+
+@Composable
+private fun PeerUpdateRow(
+    peer: PeerDevice,
+    installedCode: Int,
+    busy: Boolean,
+    onUpdate: () -> Unit
+) {
+    val c = LocalG.current
+    val older = peer.versionCode in 1 until installedCode
+    val unknown = peer.versionCode == 0
+    val newer = peer.versionCode > installedCode
+    val needsUpdate = older || unknown
+    GCard(padding = 12.dp) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.size(36.dp).clip(CircleShape).background(c.primarySoft),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    peer.name.take(1),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = c.primary
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    Fmt.ltr(peer.name),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = c.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    when {
+                        older -> Fmt.fa("نسخهٔ قاصدک روی این گوشی قدیمی است — بروزرسانی کنید")
+                        unknown -> "نسخهٔ قاصدک روی این گوشی مشخص نیست — بروزرسانی کنید"
+                        newer -> "نسخهٔ جدیدتری روی این گوشی نصب است"
+                        else -> "قاصدک روی این گوشی به‌روز است"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (needsUpdate) c.warn else if (newer) c.accent else c.success
+                )
+            }
+            if (needsUpdate) {
+                TextButton(onClick = onUpdate, enabled = !busy) {
+                    Text("بروزرسانی کنید", color = c.primary)
+                }
+            }
         }
     }
 }

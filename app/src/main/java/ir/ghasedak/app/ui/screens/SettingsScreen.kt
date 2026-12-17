@@ -27,8 +27,11 @@ import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Storage
@@ -81,6 +84,7 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
     var disableLock by remember { mutableStateOf(false) }
     var changePinStep by remember { mutableStateOf(0) } // 0 off, 1 verify current, 2 set new
     var timeoutDialog by remember { mutableStateOf(false) }
+    var clearDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         Modifier.fillMaxSize().padding(horizontal = 18.dp),
@@ -221,6 +225,56 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
                     subtitle = "اسکن بارکد دستگاه مقابل",
                     onClick = onScan
                 )
+                DividerLine()
+                SettingRow(
+                    title = "کد ۶ رقمی جدید بساز",
+                    subtitle = "کد فعلی باطل می‌شود و یک کد تازه ساخته می‌شود",
+                    onClick = { core.renewPairingCode() }
+                )
+                SettingRow(
+                    title = "جست‌وجوی دوبارهٔ دستگاه‌ها",
+                    subtitle = "فوراً دستگاه‌های اطراف را روی وای‌فای صدا بزن",
+                    onClick = {
+                        runCatching { core.discovery.sweep() }
+                        runCatching { core.discovery.announceNow() }
+                    }
+                )
+                DividerLine()
+                RowLabel("روش انتقال", "وای‌فای مشترک · وای‌فای دایرکت · هات‌اسپات موقت")
+            }
+            Spacer(Modifier.height(14.dp))
+        }
+
+        item {
+            GCard {
+                SectionHeader(title = "اعلان‌ها و نگهداری", icon = Icons.Rounded.Notifications)
+                SettingRow(
+                    title = "اعلان دریافت فایل",
+                    subtitle = "وقتی فایلی می‌رسد یا کسی درخواست اتصال می‌دهد خبر بده",
+                    trailing = {
+                        Switch(
+                            checked = settings.receiveNotifications,
+                            onCheckedChange = { on ->
+                                core.updateSettings { it.copy(receiveNotifications = on) }
+                            }
+                        )
+                    }
+                )
+                DividerLine()
+                SettingRow(
+                    title = "پاک‌کردن خودکار تاریخچه",
+                    subtitle = when (settings.autoClearDays) {
+                        0 -> "هرگز"
+                        else -> Fmt.fa("بعد از ${settings.autoClearDays} روز")
+                    },
+                    onClick = { clearDialog = true }
+                )
+                DividerLine()
+                SettingRow(
+                    title = "پاک کردن همهٔ پیام‌های چت",
+                    subtitle = "فقط متن‌های چت پاک می‌شوند، فایل‌های دریافتی می‌مانند",
+                    onClick = { core.clearAllChat() }
+                )
             }
             Spacer(Modifier.height(14.dp))
         }
@@ -340,6 +394,30 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
                     subtitle = "فقط لیست پاک می‌شود، فایل‌ها می‌مانند",
                     onClick = { core.clearHistory() }
                 )
+                DividerLine()
+                SettingRow(
+                    title = "پاک‌سازی فایل‌های موقت",
+                    subtitle = "نسخه‌های نیمه‌کاره و فایل‌های موقت آزاد می‌شوند",
+                    onClick = { core.clearTempFiles() }
+                )
+                DividerLine()
+                SettingRow(
+                    title = "دریافتی‌ها را دسته‌بندی کن",
+                    subtitle = "در تب «انتقال» بخش «دریافتی‌ها»: عکس، فیلم، آهنگ، فایل و APK",
+                    onClick = onBack
+                )
+            }
+            Spacer(Modifier.height(14.dp))
+        }
+
+        item {
+            GCard {
+                SectionHeader(title = "راهنمای سریع", icon = Icons.Rounded.Info)
+                Text(
+                    "۱) برای اتصال، روی هر دو گوشی وای‌فای را روشن کن و از خانه بارکد یکی را اسکن کن یا کد ۶ رقمی را وارد کن.\n۲) بعد از اتصال، صفحهٔ چت باز می‌شود؛ متن، عکس و هر فایل را همان‌جا بفرست؛ هر دو طرف در همین چت می‌بینند.\n۳) اگر گوشی مقابل نسخهٔ قدیمی قاصدک دارد، در تب «آپدیت» دکمهٔ «بروزرسانی کنید» را بزن؛ فقط بخش‌های تغییرکرده منتقل می‌شود.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = c.muted
+                )
             }
             Spacer(Modifier.height(14.dp))
         }
@@ -458,6 +536,45 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
             lock = core.lock,
             onDismiss = { changePinStep = 0 },
             onCreated = { changePinStep = 0 }
+        )
+    }
+
+    if (clearDialog) {
+        val options = listOf(
+            0 to "هرگز",
+            7 to "بعد از ۷ روز",
+            30 to "بعد از ۳۰ روز"
+        )
+        AlertDialog(
+            onDismissRequest = { clearDialog = false },
+            title = { Text("پاک‌کردن خودکار تاریخچه") },
+            text = {
+                Column {
+                    options.forEach { (days, label) ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    core.updateSettings { it.copy(autoClearDays = days) }
+                                    clearDialog = false
+                                }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = settings.autoClearDays == days,
+                                onClick = {
+                                    core.updateSettings { it.copy(autoClearDays = days) }
+                                    clearDialog = false
+                                }
+                            )
+                            Text(label, style = MaterialTheme.typography.bodyMedium, color = c.text)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { clearDialog = false }) { Text("بستن") } }
         )
     }
 

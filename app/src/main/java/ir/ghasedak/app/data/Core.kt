@@ -32,6 +32,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -46,7 +47,9 @@ data class LinkEvent(
     val peerId: String,
     val peerName: String,
     val incoming: Boolean,
-    val at: Long = System.currentTimeMillis()
+    val at: Long = System.currentTimeMillis(),
+    /** How the link was made: "qr", "code", "p2p", "hotspot" or "wifi". */
+    val method: String = ""
 )
 
 /** Outcome of a QR scan, so the screen can react (ask for Wi-Fi, ask for permission…). */
@@ -162,6 +165,14 @@ class Core(val context: Context) {
     private val _inbox = MutableStateFlow<List<InboxMessage>>(emptyList())
     val inbox: StateFlow<List<InboxMessage>> = _inbox.asStateFlow()
 
+    /** Chat conversation: text messages, merged with files in the chat screen. */
+    private val _chat = MutableStateFlow<List<ChatMessage>>(emptyList())
+    val chat: StateFlow<List<ChatMessage>> = _chat.asStateFlow()
+
+    /** How each connected peer is reachable ("wifi", "qr", "code", "p2p", "hotspot"). */
+    private val _linkMethods = MutableStateFlow<Map<String, String>>(emptyMap())
+    val linkMethods: StateFlow<Map<String, String>> = _linkMethods.asStateFlow()
+
     /** Path of an APK that arrived over the update channel and waits to be installed. */
     private val _pendingInstall = MutableStateFlow<InstallOffer?>(null)
     val pendingInstall: StateFlow<InstallOffer?> = _pendingInstall.asStateFlow()
@@ -246,6 +257,7 @@ class Core(val context: Context) {
         fingerprint = Crypto.fingerprint(working.publicKey)
         _state.value = working
         _transfers.value = working.history.sortedByDescending { it.createdAt }
+        _chat.value = working.chat.sortedBy { it.at }
         persistNow()
     }
 
@@ -265,7 +277,8 @@ class Core(val context: Context) {
 
     fun persistNow() {
         val snapshot = _state.value.copy(
-            history = _transfers.value.filter { it.isFinished }.take(400)
+            history = _transfers.value.filter { it.isFinished }.take(400),
+            chat = _chat.value.takeLast(400)
         )
         runCatching { stateFile.writeText(json.encodeToString(PersistedState.serializer(), snapshot)) }
     }
@@ -400,6 +413,7 @@ class Core(val context: Context) {
 
         discovery.onPeerAppeared = { peer -> engine.onPeerAvailable(peer) }
         scope.launch { cleanStagedCopies() }
+        scope.launch { pruneOldHistory() }
 
         scope.launch {
             discovery.peers.collect { map ->
@@ -449,7 +463,7 @@ class Core(val context: Context) {
         scope.launch {
             while (true) {
                 delay(TOKEN_ROTATE_MS)
-                rotateToken()
+                rotateSessionToken()
             }
         }
         scope.launch {
@@ -501,13 +515,36 @@ class Core(val context: Context) {
         }
     }
 
+    /** Drops old history entries when the user asked for automatic cleanup. */
+    private fun pruneOldHistory() {
+        val days = settings.autoClearDays
+        if (days <= 0) return
+        val cutoff = System.currentTimeMillis() - days * 24L * 60 * 60 * 1000
+        val kept = _transfers.value.filterNot { it.isFinished && it.createdAt in 1 until cutoff }
+        if (kept.size != _transfers.value.size) {
+            _transfers.value = kept
+            schedulePersist()
+        }
+        val keptChat = _chat.value.filterNot { it.at in 1 until cutoff }
+        if (keptChat.size != _chat.value.size) _chat.value = keptChat
+    }
+
     fun rotateToken() {
+        rotateSessionToken()
+        _code.value = Crypto.numericCode()
+    }
+
+    /**
+     * Renews the per-session secret in the QR only. The six digit code stays
+     * the same until someone uses it or the user asks for a new one, so it
+     * does not change while the other person is typing it.
+     */
+    private fun rotateSessionToken() {
         val previous = _token.value
         val now = System.currentTimeMillis()
         recentTokens[previous] = now
         recentTokens.entries.removeAll { now - it.value > TOKEN_TTL_MS }
         _token.value = Crypto.randomToken()
-        _code.value = Crypto.numericCode()
     }
 
     /** The numeric code is single use: a successful pairing retires it. */
@@ -782,7 +819,9 @@ class Core(val context: Context) {
         _requests.value = _requests.value + request
         // If the app is not on screen the dialog cannot be seen, so say it in
         // the notification shade as well.
-        Notify.incomingRequest(context, request.id, request.peerName, request.title)
+        if (settings.receiveNotifications) {
+            Notify.incomingRequest(context, request.id, request.peerName, request.title)
+        }
         val result = withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
         pendingDecisions.remove(request.id)
         _requests.value = _requests.value.filterNot { it.id == request.id }
@@ -875,6 +914,12 @@ class Core(val context: Context) {
     fun sendText(text: String, targets: List<PeerDevice>) {
         if (text.isBlank() || targets.isEmpty()) return
         scope.launch { targets.forEach { engine.enqueueText(it, text) } }
+    }
+
+    /** Sends a chat message to one device; it appears in the chat once sent. */
+    fun sendChat(peer: PeerDevice, text: String) {
+        if (text.isBlank()) return
+        engine.enqueueText(peer, text)
     }
 
     fun sendChannelVersion(channelId: String, targets: List<PeerDevice>) {
@@ -1035,27 +1080,94 @@ class Core(val context: Context) {
      * The code is never broadcast: we probe each nearby device over its own
      * connection and only the one holding that code answers. Someone listening
      * on the network therefore learns nothing.
+     *
+     * Broadcast discovery alone is not enough: many routers (and phone
+     * hotspots) drop broadcast packets, which made this tab report "not
+     * found" although both phones were on the same Wi-Fi. So the search also
+     * sweeps the local subnet with direct queries and finally tries the app's
+     * usual ports, and keeps trying for a few seconds instead of giving up
+     * after the first look.
      */
     suspend fun pairByCode(code: String): PeerDevice? {
-        if (code.length != 6 || code.any { !it.isDigit() }) return null
-        var candidates = peers.value.values.toList()
-        var waited = 0
-        while (candidates.isEmpty() && waited < 2400) {
-            delay(200)
-            waited += 200
-            candidates = peers.value.values.toList()
-        }
-        if (candidates.isEmpty()) return null
+        val clean = code.filter { it.isDigit() }
+        if (clean.length != 6) return null
         return withContext(Dispatchers.IO) {
-            for (peer in candidates) {
-                if (engine.probe(peer, code)) {
-                    val withToken = peer.copy(pairToken = code)
-                    peers.value = peers.value + (peer.id to withToken)
-                    return@withContext withToken
+            val deadline = System.currentTimeMillis() + 15_000
+            var lastSweep = 0L
+            var lastTcpSweep = 0L
+            val checked = HashMap<String, Long>()
+            while (System.currentTimeMillis() < deadline) {
+                val now = System.currentTimeMillis()
+                if (now - lastSweep > 1200) {
+                    lastSweep = now
+                    runCatching { discovery.sweep() }
+                    runCatching { discovery.announceNow() }
                 }
+                val candidates = LinkedHashMap<String, PeerDevice>()
+                peers.value.values.forEach { p ->
+                    if (p.ip.isNotBlank() && p.port > 0) candidates[p.ip + ":" + p.port] = p
+                }
+                state.value.knownPeers.forEach { p ->
+                    if (p.ip.isNotBlank() && p.port > 0) {
+                        candidates.putIfAbsent(p.ip + ":" + p.port, p)
+                    }
+                }
+                for (peer in candidates.values) {
+                    val key = peer.ip + ":" + peer.port
+                    val last = checked[key] ?: 0L
+                    if (now - last < 2500) continue
+                    checked[key] = now
+                    val found = runCatching { engine.probe(peer, clean) }.getOrNull()
+                    if (found != null) {
+                        val linked = found.copy(pairToken = clean)
+                        markLinked(linked, "code")
+                        return@withContext linked
+                    }
+                }
+                // UDP may be blocked completely. Try the app's usual ports on
+                // every host of the local subnet a couple of times.
+                if (now - lastTcpSweep > 4000) {
+                    lastTcpSweep = now
+                    val found = probeSubnetForCode(clean)
+                    if (found != null) {
+                        markLinked(found, "code")
+                        return@withContext found
+                    }
+                }
+                delay(350)
             }
             null
         }
+    }
+
+    /**
+     * Tries the first few listening ports on every address of the local /24.
+     * Every socket is short-lived and they run with bounded parallelism so
+     * the phone stays responsive while the search runs.
+     */
+    private suspend fun probeSubnetForCode(code: String): PeerDevice? {
+        val hosts = runCatching { Net.sweepTargets(context) }.getOrDefault(emptyList())
+        if (hosts.isEmpty()) return null
+        val ports = listOf(8787, 8788, 8789)
+        val result = java.util.concurrent.atomic.AtomicReference<PeerDevice?>(null)
+        kotlinx.coroutines.coroutineScope {
+            val sem = kotlinx.coroutines.sync.Semaphore(64)
+            outer@ for (host in hosts) {
+                if (result.get() != null) break@outer
+                val ip = host.hostAddress ?: continue
+                for (p in ports) {
+                    launch(Dispatchers.IO) {
+                        sem.withPermit {
+                            if (result.get() != null) return@withPermit
+                            val probe = PeerDevice(id = "", name = "", ip = ip, port = p)
+                            val found = runCatching { engine.probe(probe, code) }.getOrNull()
+                            if (found != null) result.compareAndSet(null, found.copy(pairToken = code))
+                        }
+                    }
+                }
+            }
+        }
+        return result.get()?.copy(pairToken = code)
     }
 
     fun peerFromQr(payload: QrPayload): PeerDevice {
@@ -1084,21 +1196,48 @@ class Core(val context: Context) {
      * on. Without this the receiver would keep the sender's temporary source
      * port and could never call back.
      */
-    fun rememberPeerAddress(id: String, name: String, publicKey: String, ip: String, port: Int) {
+    fun rememberPeerAddress(
+        id: String,
+        name: String,
+        publicKey: String,
+        ip: String,
+        port: Int,
+        versionCode: Int = 0
+    ) {
         if (id.isBlank() || ip.isBlank() || port !in 1024..65535) return
         trustPeer(id, name, publicKey)
         val current = peers.value[id]
         val fp = current?.fingerprint?.takeIf { it.isNotBlank() } ?: Crypto.fingerprint(publicKey)
+        val known = _state.value.knownPeers.firstOrNull { it.id == id }
         val updated = (current ?: PeerDevice(id = id, name = name, ip = ip, port = port)).copy(
             name = name.ifBlank { current?.name ?: name },
             ip = ip,
             port = port,
             lastSeen = System.currentTimeMillis(),
             trusted = true,
-            fingerprint = fp
+            fingerprint = fp,
+            versionCode = versionCode.takeIf { it > 0 } ?: current?.versionCode ?: known?.versionCode ?: 0
         )
         peers.value = peers.value + (id to updated)
         runCatching { discovery.inject(updated) }
+        // Keep the known-device list's version in sync so the chat/updates
+        // screens can tell when the other phone runs an older build.
+        val knownList = _state.value.knownPeers
+        val existingKnown = knownList.firstOrNull { it.id == id }
+        val mergedKnown = (existingKnown ?: PeerDevice(id = id, name = name, ip = ip, port = port)).copy(
+            name = updated.name,
+            ip = ip,
+            port = port,
+            versionCode = updated.versionCode,
+            lastSeen = updated.lastSeen,
+            trusted = true,
+            fingerprint = fp
+        )
+        if (existingKnown == null || existingKnown.versionCode != updated.versionCode) {
+            mutateState { st ->
+                st.copy(knownPeers = (st.knownPeers.filterNot { it.id == id } + mergedKnown).takeLast(100))
+            }
+        }
     }
 
     /**
@@ -1293,7 +1432,7 @@ class Core(val context: Context) {
                 runCatching { engine.handshake(peer, payload.token) }.getOrNull()
             }
             if (direct != null) {
-                markLinked(direct)
+                markLinked(direct, "wifi")
                 return QrConnectResult.Connected(direct)
             }
         }
@@ -1313,7 +1452,7 @@ class Core(val context: Context) {
             triedP2p = true
             val connected = tryP2p(payload)
             if (connected != null) {
-                markLinked(connected)
+                markLinked(connected, "p2p")
                 return QrConnectResult.Connected(connected)
             }
         }
@@ -1328,7 +1467,7 @@ class Core(val context: Context) {
             triedHotspot = true
             val overHotspot = tryHotspot(payload)
             if (overHotspot != null) {
-                markLinked(overHotspot)
+                markLinked(overHotspot, "hotspot")
                 return QrConnectResult.Connected(overHotspot)
             }
         }
@@ -1481,27 +1620,34 @@ class Core(val context: Context) {
         if (!linked && activeSessions.value.isEmpty()) releaseHotspotJoin()
     }
 
-    private fun markLinked(peer: PeerDevice) {
+    private fun markLinked(peer: PeerDevice, method: String = "qr") {
         val fresh = peer.copy(lastSeen = System.currentTimeMillis(), trusted = true)
         peers.value = peers.value + (fresh.id to fresh)
         runCatching { discovery.inject(fresh) }
         Net.bindProcessToLocalNetwork(context)
-        announceLink(fresh.id, fresh.name, incoming = false)
+        announceLink(fresh.id, fresh.name, incoming = false, method = method)
     }
 
-    /** The other phone just scanned our QR code; tell the user. */
-    fun onPeerLinked(peerId: String, peerName: String) {
-        announceLink(peerId, peerName, incoming = true)
+    /** The other phone just scanned our QR code or typed our code; tell the user. */
+    fun onPeerLinked(peerId: String, peerName: String, method: String = "wifi") {
+        announceLink(peerId, peerName, incoming = true, method = method)
     }
 
-    fun announceLink(peerId: String, peerName: String, incoming: Boolean) {
+    fun announceLink(
+        peerId: String,
+        peerName: String,
+        incoming: Boolean,
+        method: String = "wifi"
+    ) {
         _lastLink.value = LinkEvent(
             id = System.nanoTime(),
             peerId = peerId,
             peerName = peerName,
-            incoming = incoming
+            incoming = incoming,
+            method = method.ifBlank { "wifi" }
         )
         _connectedPeers.value = _connectedPeers.value + (peerId to System.currentTimeMillis())
+        _linkMethods.value = _linkMethods.value + (peerId to method.ifBlank { "wifi" })
     }
 
     fun focusTransfers(tab: Int) {
@@ -1545,8 +1691,100 @@ class Core(val context: Context) {
         _inbox.value = emptyList()
     }
 
-    fun offerInstall(path: String, versionCode: Int) {
-        _pendingInstall.value = InstallOffer(path, versionCode)
+    // ------------------------------------------------------------------ chat
+
+    fun addChat(peerId: String, peerName: String, fromMe: Boolean, text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty() || peerId.isBlank()) return
+        val message = ChatMessage(
+            id = UUID.randomUUID().toString().take(10),
+            peerId = peerId,
+            peerName = peerName,
+            fromMe = fromMe,
+            text = clean,
+            at = System.currentTimeMillis()
+        )
+        _chat.value = (_chat.value + message).takeLast(500)
+        schedulePersist()
+    }
+
+    fun clearChat(peerId: String) {
+        _chat.value = _chat.value.filterNot { it.peerId == peerId }
+        schedulePersist()
+    }
+
+    fun clearAllChat() {
+        _chat.value = emptyList()
+        schedulePersist()
+    }
+
+    /** Replaces the six digit pairing code with a fresh one right away. */
+    fun renewPairingCode() {
+        rotateSessionToken()
+        _code.value = Crypto.numericCode()
+    }
+
+    /** Removes temporary/staged copies without touching received files. */
+    fun clearTempFiles() {
+        runCatching {
+            stagingDir().listFiles()?.forEach { it.deleteRecursively() }
+            context.cacheDir.listFiles()?.forEach { file ->
+                if (file.name.startsWith("out-") || file.name.startsWith("delta-")) {
+                    file.deleteRecursively()
+                }
+            }
+        }
+    }
+
+    fun offerInstall(
+        path: String,
+        versionCode: Int,
+        versionName: String = "",
+        packageName: String = "",
+        isUpdate: Boolean = false
+    ) {
+        _pendingInstall.value = InstallOffer(path, versionCode, versionName, packageName, isUpdate)
+    }
+
+    /**
+     * A plain .apk arrived (sent as a file, not through the app's own update
+     * channel). Look inside it: if that app is already installed on this phone
+     * with an older version, say "بروزرسانی کنید" instead of silently doing
+     * nothing.
+     */
+    fun offerIncomingApk(path: String) {
+        val file = File(path)
+        if (!file.exists()) return
+        runCatching {
+            val pm = context.packageManager
+            val info = pm.getPackageArchiveInfo(path, 0) ?: return
+            val pkg = info.packageName ?: return
+            val newCode = if (Build.VERSION.SDK_INT >= 28) {
+                info.longVersionCode.toInt()
+            } else {
+                @Suppress("DEPRECATION")
+                info.versionCode
+            }
+            val newName = info.versionName.orEmpty()
+            val installed = runCatching {
+                val pi = pm.getPackageInfo(pkg, 0)
+                if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode.toInt()
+                else {
+                    @Suppress("DEPRECATION")
+                    pi.versionCode
+                }
+            }.getOrNull()
+            val isOwn = pkg == context.packageName
+            if (installed == null || newCode > installed || (isOwn && newCode != installed)) {
+                offerInstall(
+                    path = path,
+                    versionCode = newCode,
+                    versionName = newName,
+                    packageName = pkg,
+                    isUpdate = installed != null
+                )
+            }
+        }
     }
 
     fun clearInstallOffer() {
@@ -1562,7 +1800,13 @@ data class InboxMessage(
     val at: Long
 )
 
-data class InstallOffer(val path: String, val versionCode: Int)
+data class InstallOffer(
+    val path: String,
+    val versionCode: Int,
+    val versionName: String = "",
+    val packageName: String = "",
+    val isUpdate: Boolean = false
+)
 
 data class OutgoingFile(
     val fileId: String,

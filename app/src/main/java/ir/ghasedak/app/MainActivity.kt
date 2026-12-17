@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Chat
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.SwapVert
@@ -28,6 +29,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -58,6 +60,7 @@ import androidx.navigation.navArgument
 import ir.ghasedak.app.core.Fmt
 import ir.ghasedak.app.data.Core
 import ir.ghasedak.app.data.Direction
+import ir.ghasedak.app.ui.screens.ChatScreen
 import ir.ghasedak.app.ui.screens.GroupsScreen
 import ir.ghasedak.app.ui.screens.HomeScreen
 import ir.ghasedak.app.ui.screens.LockGate
@@ -66,6 +69,7 @@ import ir.ghasedak.app.ui.screens.ScanScreen
 import ir.ghasedak.app.ui.screens.SendScreen
 import ir.ghasedak.app.ui.screens.SetupGate
 import ir.ghasedak.app.ui.screens.SettingsScreen
+import ir.ghasedak.app.ui.screens.linkMethodLabel
 import ir.ghasedak.app.ui.screens.TransfersScreen
 import ir.ghasedak.app.ui.screens.UpdatesScreen
 import ir.ghasedak.app.ui.theme.GhasedakTheme
@@ -99,9 +103,10 @@ private data class Tab(val route: String, val label: String, val icon: ImageVect
 private val tabs = listOf(
     Tab("home", "خانه", Icons.Rounded.Home),
     Tab("send", "ارسال", Icons.Rounded.Upload),
-    Tab("transfers", "انتقال‌ها", Icons.Rounded.SwapVert),
-    Tab("groups", "گروه‌ها", Icons.Rounded.Groups),
-    Tab("updates", "بروزرسانی", Icons.Rounded.SystemUpdate)
+    Tab("chat", "چت", Icons.Rounded.Chat),
+    Tab("transfers", "انتقال", Icons.Rounded.SwapVert),
+    Tab("groups", "گروه", Icons.Rounded.Groups),
+    Tab("updates", "آپدیت", Icons.Rounded.SystemUpdate)
 )
 
 @Composable
@@ -109,7 +114,10 @@ private fun AppRoot(core: Core) {
     val nav = rememberNavController()
     val backStack by nav.currentBackStackEntryAsState()
     val route = backStack?.destination?.route ?: "home"
-    val showBar = tabs.any { it.route == route }
+    // Routes with arguments look like "send?peers={peers}" or "chat?peer={peer}";
+    // the bottom bar must stay on those screens too and mark the right tab.
+    val baseRoute = route.substringBefore("?")
+    val showBar = true
     val snackbar = remember { SnackbarHostState() }
 
     val requests by core.requests.collectAsStateWithLifecycle()
@@ -122,20 +130,26 @@ private fun AppRoot(core: Core) {
     LaunchedEffect(inbox.firstOrNull()?.id) {
         val message = inbox.firstOrNull()
         if (message != null && message.peerId != core.deviceId) {
-            snackbar.showSnackbar("متن از ${message.peerName}: ${message.text.take(60)}")
+            snackbar.showSnackbar(
+                "پیام جدید از ${message.peerName}: ${message.text.take(60)}",
+                duration = SnackbarDuration.Short
+            )
         }
     }
 
-    // Both phones say "connected" as soon as the QR scan link is up: the
-    // scanner gets "you connected to X", the scanned phone gets "X connected".
+    // Both phones say "connected" as soon as the link is up: the scanner gets
+    // "you connected to X", the scanned phone gets "X connected", and the
+    // message names the link (Wi-Fi, QR, code, Direct or hotspot) so the user
+    // knows what is actually connected.
     LaunchedEffect(lastLink?.id) {
         val link = lastLink ?: return@LaunchedEffect
+        val how = linkMethodLabel(link.method)
         val text = if (link.incoming) {
-            "«${link.peerName}» به این دستگاه متصل شد ✅"
+            "«${link.peerName}» به این دستگاه متصل شد ✅\nروش اتصال: $how — حالا می‌توانید چت و فایل بفرستید."
         } else {
-            "به «${link.peerName}» متصل شدید ✅"
+            "به «${link.peerName}» متصل شدید ✅\nروش اتصال: $how — حالا می‌توانید چت و فایل بفرستید."
         }
-        snackbar.showSnackbar(text)
+        snackbar.showSnackbar(text, duration = SnackbarDuration.Long)
     }
 
     // When a file starts arriving, go straight to the incoming list so the
@@ -159,11 +173,13 @@ private fun AppRoot(core: Core) {
             snackbarHost = { SnackbarHost(snackbar) },
             bottomBar = {
                 if (showBar) {
-                    GhasedakBottomBar(current = route) { target ->
+                    GhasedakBottomBar(current = baseRoute) { target ->
+                        // Always land on the tab itself and keep Home at the
+                        // bottom of the stack, so Home is reachable from every
+                        // screen (transfers, scan, settings, chat…).
                         nav.navigate(target) {
                             launchSingleTop = true
-                            popUpTo("home") { saveState = true }
-                            restoreState = true
+                            popUpTo("home") { inclusive = false }
                         }
                     }
                 }
@@ -199,6 +215,17 @@ private fun AppRoot(core: Core) {
                     )
                 }
                 composable("transfers") { TransfersScreen(core) }
+                composable(
+                    route = "chat?peer={peer}",
+                    arguments = listOf(navArgument("peer") { defaultValue = "" })
+                ) { entry ->
+                    val peerId = entry.arguments?.getString("peer").orEmpty()
+                    ChatScreen(
+                        core = core,
+                        presetPeerId = peerId,
+                        onConnect = { nav.navigate("scan") }
+                    )
+                }
                 composable("groups") {
                     GroupsScreen(core) { group ->
                         nav.navigate("send?peers=" + group.memberIds.joinToString(","))
@@ -220,7 +247,7 @@ private fun AppRoot(core: Core) {
                         onBack = { nav.popBackStack() },
                         onShowQr = { nav.navigate("qr") },
                         onPaired = { peer ->
-                            nav.navigate("send?peers=${peer.id}") {
+                            nav.navigate("chat?peer=${peer.id}") {
                                 popUpTo("home")
                             }
                         }
@@ -319,13 +346,34 @@ private fun AppRoot(core: Core) {
     if (pending != null) {
         AlertDialog(
             onDismissRequest = { core.clearInstallOffer() },
-            title = { Text("نسخهٔ جدید قاصدک") },
-            text = {
+            title = {
                 Text(
-                    Fmt.fa(
-                        "نسخهٔ ${pending.versionCode} دریافت شد. برای نصب، اجازهٔ نصب بسته لازم است."
-                    )
+                    when {
+                        pending.isUpdate -> "بروزرسانی کنید"
+                        pending.packageName.isNotBlank() -> "نصب برنامه"
+                        else -> "نسخهٔ جدید قاصدک"
+                    }
                 )
+            },
+            text = {
+                Column {
+                    val version = pending.versionName.ifBlank { "نسخهٔ " + pending.versionCode }
+                    Text(
+                        Fmt.fa(
+                            if (pending.isUpdate)
+                                "برنامهٔ روی این گوشی قدیمی است. $version دریافت شد؛ برای بروزرسانی دکمهٔ زیر را بزن."
+                            else "$version دریافت شد. برای نصب، اجازهٔ نصب بسته لازم است."
+                        )
+                    )
+                    if (pending.isUpdate) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "فقط بخش‌های تغییرکرده منتقل شده و اطلاعات برنامه حفظ می‌شود.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -336,7 +384,7 @@ private fun AppRoot(core: Core) {
                         ApkInstaller.requestPermission(core.context)
                     }
                     core.clearInstallOffer()
-                }) { Text("نصب") }
+                }) { Text(if (pending.isUpdate) "بروزرسانی و نصب" else "نصب") }
             },
             dismissButton = {
                 TextButton(onClick = { core.clearInstallOffer() }) { Text("بعداً") }

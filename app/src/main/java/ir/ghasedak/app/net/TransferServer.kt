@@ -269,10 +269,19 @@ class TransferServer(private val core: Core) {
                 core.trustPeer(peer.id, peer.name, hello.publicKey)
                 core.rotatePairingCode()
             }
+            core.rememberPeerAddress(
+                id = hello.id,
+                name = hello.name,
+                publicKey = hello.publicKey,
+                ip = address,
+                port = hello.port,
+                versionCode = hello.versionCode
+            )
             if (hello.pair) {
-                // The other phone just scanned this phone's QR code: say
-                // "connected" on this side too.
-                core.onPeerLinked(peer.id, peer.name)
+                // The other phone just scanned this phone's QR code or typed
+                // its code: say "connected" on this side too, with the way it
+                // connected so the user knows which link is up.
+                core.onPeerLinked(peer.id, peer.name, hello.via)
             }
 
             receiveLoop(wire, peer)
@@ -307,7 +316,9 @@ class TransferServer(private val core: Core) {
                         val msg = runCatching {
                             core.json.decodeFromString(TextMsg.serializer(), frame.header)
                         }.getOrNull() ?: continue
-                        core.addInbox(peer.id, peer.name, msg.text.take(MAX_TEXT_LENGTH))
+                        val text = msg.text.take(MAX_TEXT_LENGTH)
+                        core.addInbox(peer.id, peer.name, text)
+                        core.addChat(peer.id, peer.name, fromMe = false, text = text)
                         wire.send(
                             Msg.FILE_ACK,
                             core.json.encodeToString(FileAck.serializer(), FileAck("text", true))
@@ -554,13 +565,25 @@ class TransferServer(private val core: Core) {
                     core.recordIncomingVersion(update.copy(sha256 = digest ?: update.sha256), file)
                 }
                 if (update.isAppUpdate && stored.file != null) {
-                    core.offerInstall(stored.file.absolutePath, update.versionCode)
+                    core.offerInstall(
+                        path = stored.file.absolutePath,
+                        versionCode = update.versionCode,
+                        versionName = update.versionName,
+                        packageName = update.packageName,
+                        isUpdate = true
+                    )
                 }
             }
             if (offer.update == null) {
+                val apk = stored.file
+                if (apk != null && meta.name.endsWith(".apk", ignoreCase = true)) {
+                    core.offerIncomingApk(apk.absolutePath)
+                }
                 // Tell the user it arrived and where it went; silent receives
                 // look like nothing happened.
-                Notify.received(core.context, meta.name, stored.location, meta.mime)
+                if (core.settings.receiveNotifications) {
+                    Notify.received(core.context, meta.name, stored.location, meta.mime)
+                }
             }
             return Result.success(stored.file ?: receiver.part)
         }
@@ -609,7 +632,15 @@ class TransferServer(private val core: Core) {
             }
             stored.file?.let { file ->
                 core.recordIncomingVersion(update.copy(sha256 = digest), file)
-                if (update.isAppUpdate) core.offerInstall(file.absolutePath, update.versionCode)
+                if (update.isAppUpdate) {
+                    core.offerInstall(
+                        path = file.absolutePath,
+                        versionCode = update.versionCode,
+                        versionName = update.versionName,
+                        packageName = update.packageName,
+                        isUpdate = true
+                    )
+                }
             }
             return Result.success(stored.file ?: out)
         }

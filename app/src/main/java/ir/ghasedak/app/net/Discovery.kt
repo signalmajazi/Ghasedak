@@ -26,7 +26,9 @@ data class DiscoveryPacket(
     val port: Int,
     val fp: String = "",
     val vc: Int = 0,
-    val hidden: Boolean = false
+    val hidden: Boolean = false,
+    /** A direct "are you there?" request; answered privately, not recorded. */
+    val query: Boolean = false
 )
 
 /**
@@ -116,6 +118,13 @@ class Discovery(
     private fun handlePacket(text: String, ip: String) {
         val pkt = runCatching { json.decodeFromString(DiscoveryPacket.serializer(), text) }.getOrNull() ?: return
         if (pkt.id == localId) return
+        if (pkt.query) {
+            // Someone is actively looking for devices on this network (for
+            // example the code tab). Answer them directly so discovery still
+            // works on routers and phones that drop UDP broadcasts.
+            if (!packetProvider().hidden) replyTo(ip)
+            return
+        }
         if (pkt.hidden) return
         val now = System.currentTimeMillis()
         val existing = _peers.value[pkt.id]
@@ -137,6 +146,35 @@ class Discovery(
     /** Sends one announcement right away (used when a Wi-Fi Direct group forms). */
     fun announceNow() {
         runCatching { announce() }
+    }
+
+    /** Answers a direct query from [ip] with our own announcement. */
+    private fun replyTo(ip: String) {
+        val s = socket ?: return
+        val payload = runCatching {
+            json.encodeToString(DiscoveryPacket.serializer(), packetProvider()).toByteArray(Charsets.UTF_8)
+        }.getOrNull() ?: return
+        runCatching {
+            s.send(DatagramPacket(payload, payload.size, java.net.InetAddress.getByName(ip), port))
+        }
+    }
+
+    /**
+     * Actively asks every device on the local subnet "are you there?".
+     * Broadcast discovery can be blocked by some routers and by phone
+     * hotspots; unicast queries reach the other phone anyway.
+     */
+    fun sweep() {
+        val s = socket ?: return
+        val base = packetProvider().copy(query = true, hidden = false)
+        val payload = runCatching {
+            json.encodeToString(DiscoveryPacket.serializer(), base).toByteArray(Charsets.UTF_8)
+        }.getOrNull() ?: return
+        for (target in Net.sweepTargets()) {
+            runCatching {
+                s.send(DatagramPacket(payload, payload.size, target, port))
+            }
+        }
     }
 
     private fun announce() {

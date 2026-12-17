@@ -385,6 +385,29 @@ object Net {
     }.getOrDefault(false)
 
     /**
+     * Every IPv4 host on the same /24 subnet as this phone, best local
+     * network first. Used for an active unicast sweep when broadcast
+     * discovery is blocked.
+     */
+    fun sweepTargets(context: Context? = null): List<InetAddress> {
+        val ctx = context ?: appContext
+        val out = LinkedHashSet<String>()
+        val mine = localIpv4s(ctx)
+        for (self in mine.take(3)) {
+            val parts = self.split('.')
+            if (parts.size != 4) continue
+            val prefix = parts[0] + "." + parts[1] + "." + parts[2] + "."
+            for (i in 1..254) {
+                val host = prefix + i
+                if (host != self) out.add(host)
+            }
+        }
+        return out.mapNotNull { ip ->
+            runCatching { InetAddress.getByName(ip) }.getOrNull()
+        }
+    }
+
+    /**
      * Android 10–12 additionally needs Location services switched on for
      * Wi-Fi Direct (Android 13+ does not, because the app asks for the nearby
      * devices permission without location). Returns true where it is not needed.

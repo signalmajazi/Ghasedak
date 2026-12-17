@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Cancel
@@ -36,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -75,14 +78,17 @@ fun TransfersScreen(core: Core) {
         }
     }
 
+    var category by remember { mutableStateOf("همه") }
+
     val active = transfers.filter { !it.isFinished }
     val incoming = transfers
         .filter { it.direction == Direction.IN }
         .sortedBy { if (it.isFinished) 1 else 0 }
     val history = transfers.filter { it.isFinished }
+    val categories = listOf("همه", "عکس", "فیلم", "آهنگ", "فایل", "APK")
     val list = when (tab) {
         0 -> active
-        1 -> incoming
+        1 -> if (category == "همه") incoming else incoming.filter { fileCategory(it) == category }
         else -> history
     }
 
@@ -117,6 +123,37 @@ fun TransfersScreen(core: Core) {
             TabButton("تاریخچه", history.size, tab == 2, Modifier.weight(1f)) { tab = 2 }
         }
 
+        if (tab == 1 && incoming.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                categories.forEach { name ->
+                    val count = if (name == "همه") incoming.size
+                    else incoming.count { fileCategory(it) == name }
+                    val activeCat = category == name
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (activeCat) c.primarySoft else c.surfaceAlt)
+                            .clickable { category = name }
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            if (count > 0) Fmt.fa("$name $count") else name,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (activeCat) c.primary else c.muted,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+
         Spacer(Modifier.height(12.dp))
 
         if (list.isEmpty()) {
@@ -129,12 +166,13 @@ fun TransfersScreen(core: Core) {
                     },
                     title = when (tab) {
                         0 -> "انتقال فعالی نیست"
-                        1 -> "هنوز دریافتی‌ای نیست"
+                        1 -> if (category == "همه") "هنوز دریافتی‌ای نیست" else "در بخش «$category» چیزی نیست"
                         else -> "تاریخچه خالی است"
                     },
                     subtitle = when (tab) {
                         0 -> "فایلی بفرست تا اینجا زنده ببینی."
-                        1 -> "فایلی که برایت می‌فرستند همین‌جا زنده نشان داده می‌شود."
+                        1 -> if (category == "همه") "فایلی که برایت می‌فرستند همین‌جا زنده نشان داده می‌شود."
+                        else "دستهٔ دیگری را انتخاب کن یا همه را ببین."
                         else -> "هر ارسال و دریافتی اینجا ثبت می‌شود."
                     }
                 )
@@ -142,7 +180,7 @@ fun TransfersScreen(core: Core) {
         } else {
             LazyColumn(
                 Modifier.fillMaxSize().padding(horizontal = 18.dp),
-                contentPadding = PaddingValues(bottom = 16.dp),
+                contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(list, key = { it.id }) { item ->
@@ -297,6 +335,20 @@ private fun StatusPill(item: TransferItem) {
         TransferStatus.QUEUED -> Triple("در صف", c.muted, Icons.Rounded.History)
     }
     SoftPill(text = text, color = color, icon = icon)
+}
+
+/** Bucket used by the received-files tabs: photo, video, music, APK or other. */
+fun fileCategory(item: TransferItem): String {
+    val mime = item.mime.lowercase()
+    val name = item.fileName.lowercase()
+    fun ends(vararg ext: String) = ext.any { name.endsWith(it) }
+    return when {
+        mime == "application/vnd.android.package-archive" || ends(".apk", ".xapk", ".apks") -> "APK"
+        mime.startsWith("image/") || ends(".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic") -> "عکس"
+        mime.startsWith("video/") || ends(".mp4", ".mkv", ".mov", ".avi", ".3gp", ".webm") -> "فیلم"
+        mime.startsWith("audio/") || ends(".mp3", ".m4a", ".wav", ".ogg", ".flac", ".aac") -> "آهنگ"
+        else -> "فایل"
+    }
 }
 
 private fun errorText(raw: String): String = when (raw) {

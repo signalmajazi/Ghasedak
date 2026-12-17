@@ -89,6 +89,8 @@ fun HomeScreen(
     val state by core.state.collectAsStateWithLifecycle()
     val sessions by core.activeSessions.collectAsStateWithLifecycle()
     val linked by core.connectedPeers.collectAsStateWithLifecycle()
+    val linkMethods by core.linkMethods.collectAsStateWithLifecycle()
+    val connectedIds = (sessions.keys + linked.keys).toSet()
 
     val incoming = transfers.filter { it.direction == Direction.IN && it.status == TransferStatus.ACTIVE }
     val outgoing = transfers.filter { it.direction == Direction.OUT && it.status == TransferStatus.ACTIVE }
@@ -156,10 +158,15 @@ fun HomeScreen(
                     color = c.text
                 )
                 Spacer(Modifier.height(2.dp))
+                val connectedNames = peers.values
+                    .filter { connectedIds.contains(it.id) }
+                    .map { it.name }
                 Text(
-                    Fmt.fa("${sessions.size} دستگاه متصل"),
+                    if (connectedIds.isEmpty()) "به دستگاهی وصل نیستی"
+                    else Fmt.fa("${connectedIds.size} دستگاه متصل") +
+                        connectedNames.firstOrNull()?.let { " · " + Fmt.ltr(it) }.orEmpty(),
                     style = MaterialTheme.typography.bodySmall,
-                    color = c.muted
+                    color = if (connectedIds.isEmpty()) c.muted else c.success
                 )
             }
             Spacer(Modifier.height(16.dp))
@@ -244,7 +251,8 @@ fun HomeScreen(
             items(peers.values.toList(), key = { it.id }) { peer ->
                 PeerRow(
                     peer = peer,
-                    connected = sessions.containsKey(peer.id) || linked.containsKey(peer.id),
+                    connected = connectedIds.contains(peer.id),
+                    method = linkMethods[peer.id].orEmpty(),
                     onClick = onSend
                 )
                 Spacer(Modifier.height(10.dp))
@@ -340,7 +348,7 @@ private fun ActionTile(
 }
 
 @Composable
-private fun PeerRow(peer: PeerDevice, connected: Boolean, onClick: () -> Unit) {
+private fun PeerRow(peer: PeerDevice, connected: Boolean, method: String = "", onClick: () -> Unit) {
     val c = LocalG.current
     val newer = peer.versionCode > BuildConfig.VERSION_CODE
     val older = peer.versionCode in 1 until BuildConfig.VERSION_CODE
@@ -366,14 +374,20 @@ private fun PeerRow(peer: PeerDevice, connected: Boolean, onClick: () -> Unit) {
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    Fmt.ltr(peer.ip) + if (peer.trusted) " · مورد اعتماد" else "",
+                    run {
+                        val base = Fmt.ltr(peer.ip) + if (peer.trusted) " · مورد اعتماد" else ""
+                        if (connected && method.isNotBlank()) base + " · " + linkMethodLabel(method)
+                        else base
+                    },
                     style = MaterialTheme.typography.labelSmall,
-                    color = c.muted
+                    color = c.muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             when {
+                older -> SoftPill(text = "بروزرسانی کنید", color = c.warn)
                 newer -> SoftPill(text = "نسخهٔ جدید", color = c.warn)
-                older -> SoftPill(text = "نسخهٔ قدیمی", color = c.muted)
                 else -> SoftPill(
                     text = if (connected) "متصل" else "نزدیک",
                     color = if (connected) c.success else c.muted
