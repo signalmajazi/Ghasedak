@@ -163,8 +163,8 @@ class TransferEngine(private val core: Core) {
         client.handshake(peer, token, via)
 
     /** Wi-Fi Direct: calls the group owner and returns it as a peer, or null. */
-    fun registerAt(ownerIp: String, token: String = ""): PeerDevice? =
-        client.register(ownerIp, core.port, token)
+    fun registerAt(ownerIp: String, token: String = "", onDeclined: () -> Unit = {}): PeerDevice? =
+        client.register(ownerIp, core.port, token, onDeclined)
 
     /** Sends a read receipt when the user opens a conversation. */
     fun sendReadNotice(peer: PeerDevice) {

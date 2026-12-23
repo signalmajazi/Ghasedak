@@ -37,6 +37,16 @@ object Net {
     @Volatile
     var boundNetwork: android.net.Network? = null
 
+    /**
+     * True while a Wi-Fi Direct group is up (owner or client). Most phones do
+     * not list the group interface (p2p0) in ConnectivityManager, so this flag
+     * is what tells the binder not to pin the process to some other Wi-Fi:
+     * a pinned process sends packets for 192.168.49.x out of the wrong
+     * interface and the other phone can never be reached.
+     */
+    @Volatile
+    var p2pGroupActive: Boolean = false
+
     /** Application context, set once by Core, so sockets can be pinned to the P2P link. */
     @Volatile
     var appContext: Context? = null
@@ -85,6 +95,10 @@ object Net {
     fun localNetwork(context: Context): Network? {
         boundNetwork?.let { return it }
         findP2pNetwork()?.let { return it }
+        // A Wi-Fi Direct group is running but the system does not expose it
+        // as a Network: do not pin traffic to another Wi-Fi or the SIM. With
+        // no binding the kernel route for 192.168.49.0/24 (p2p0) is used.
+        if (p2pGroupActive) return null
         heldWifiNetwork?.let { held ->
             val stillUp = runCatching {
                 val cm = context.applicationContext
@@ -126,6 +140,9 @@ object Net {
         val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         val target = localNetwork(app)
         if (processBound && target == boundProcessNetwork) return
+        // target == null clears any old binding (null means "let the system
+        // route", which is what a Wi-Fi Direct group needs when it has no
+        // Network object of its own).
         val ok = runCatching { cm.bindProcessToNetwork(target) }.isSuccess
         if (ok) {
             boundProcessNetwork = target
@@ -258,7 +275,7 @@ object Net {
             bindProcessToLocalNetwork(app)
             return
         }
-        val p2pUp = findP2pNetwork() != null
+        val p2pUp = p2pGroupActive || findP2pNetwork() != null
         val hotspotHeld = boundNetwork != null
         if (!p2pUp && !hotspotHeld) holdLocalWifi(app) else releaseLocalWifi()
         bindProcessToLocalNetwork(app)
@@ -272,8 +289,36 @@ object Net {
     fun newSocket(target: String? = null): java.net.Socket {
         val net = boundNetwork
             ?: target?.takeIf { it.isNotBlank() && isP2pAddress(it) }?.let { p2pNetwork() }
-        if (net == null) return java.net.Socket()
-        return runCatching { net.socketFactory.createSocket() }.getOrNull() ?: java.net.Socket()
+        if (net != null) {
+            runCatching { net.socketFactory.createSocket() }.getOrNull()?.let { return it }
+        }
+        val plain = java.net.Socket()
+        // Many phones do not list the Wi-Fi Direct group as a Network in
+        // ConnectivityManager. Binding the socket straight to the p2p
+        // interface (which needs no Network object) keeps it off the SIM and
+        // the home Wi-Fi route, so 192.168.49.1 is reached.
+        if (net == null && target != null && target.isNotBlank() && isP2pAddress(target)) {
+            p2pInterface()?.let { nif -> runCatching { plain.setNetworkInterface(nif) } }
+        }
+        return plain
+    }
+
+    /** The Wi-Fi Direct interface (p2p0 / p2p-wlan0-0) while a group is up. */
+    fun p2pInterface(): NetworkInterface? {
+        val interfaces = runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+        }.getOrDefault(emptyList())
+        for (nif in interfaces) {
+            val name = nif.name.lowercase()
+            if (!name.startsWith("p2p") || !nif.isUp) continue
+            val hasV4 = runCatching {
+                nif.inetAddresses.toList().any {
+                    it is Inet4Address && it.isSiteLocalAddress && !it.isLoopbackAddress
+                }
+            }.getOrDefault(false)
+            if (hasV4) return nif
+        }
+        return null
     }
 
     /** Best single address to hand out (QR, discovery), or null. */

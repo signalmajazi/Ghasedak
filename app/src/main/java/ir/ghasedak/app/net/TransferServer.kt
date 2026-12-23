@@ -51,8 +51,8 @@ import java.util.concurrent.Semaphore
 
 private const val PATCH_ID = "__patch__"
 private const val MAX_CONNECTIONS = 6
-private const val MAX_FAILURES = 5
-private const val BLOCK_MILLIS = 5 * 60 * 1000L
+private const val MAX_FAILURES = 15
+private const val BLOCK_MILLIS = 60 * 1000L
 private const val HANDSHAKE_TIMEOUT_MS = 20_000
 private const val IDLE_TIMEOUT_MS = 120_000
 private const val MAX_HELLO_BYTES = 64 * 1024
@@ -205,6 +205,7 @@ class TransferServer(private val core: Core) {
                 }
                 // Ask the user instead of refusing outright: tapping a device
                 // in the nearby list is enough to pair.
+                val pendingBefore = core.isPairingPending(hello.id)
                 val approved = core.askPairing(
                     PairRequest(
                         id = UUID.randomUUID().toString().take(8),
@@ -215,11 +216,30 @@ class TransferServer(private val core: Core) {
                     )
                 )
                 if (!approved) {
-                    noteFailure(address)
-                    replyHello(wire, HelloAck(ok = false, reason = "pairing", port = core.port))
+                    // "pending": the prompt is on screen and its answer has
+                    // not come yet (the caller keeps waiting). "pairing": the
+                    // user tapped decline, so asking again would only nag.
+                    // Neither is a brute-force attempt: counting it used to
+                    // lock a neighbouring phone out for minutes.
+                    replyHello(
+                        wire,
+                        HelloAck(
+                            ok = false,
+                            reason = if (pendingBefore) "pending" else "pairing",
+                            port = core.port
+                        )
+                    )
                     return
                 }
                 trusted = true
+            }
+            if (!wasTrusted) {
+                // Remember the approval (or the valid pairing token) before
+                // answering: if this socket is already dead, the next hello
+                // from the same phone must not show the prompt all over
+                // again just because the user had already tapped "allow".
+                core.trustPeer(hello.id, hello.name, hello.publicKey)
+                core.rotatePairingCode()
             }
             clearFailures(address)
 
@@ -271,12 +291,6 @@ class TransferServer(private val core: Core) {
             TransferService.acquire(core.context)
             active[peer.id] = wire
 
-            if (!wasTrusted) {
-                // A valid pairing token or the user's approval just now; either
-                // way remember the key so the next contact needs no prompt.
-                core.trustPeer(peer.id, peer.name, hello.publicKey)
-                core.rotatePairingCode()
-            }
             core.rememberPeerAddress(
                 id = hello.id,
                 name = hello.name,

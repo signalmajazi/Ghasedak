@@ -300,7 +300,7 @@ class TransferClient(private val core: Core) {
      * returns the owner as a peer. The owner gets a normal pairing prompt
      * (or answers silently when the two phones already trust each other).
      */
-    fun register(ownerIp: String, myPort: Int, token: String = ""): PeerDevice? {
+    fun register(ownerIp: String, myPort: Int, token: String = "", onDeclined: () -> Unit = {}): PeerDevice? {
         var socket: Socket? = null
         var wire: Wire? = null
         try {
@@ -328,7 +328,10 @@ class TransferClient(private val core: Core) {
             val hello = Hello(
                 id = core.deviceId,
                 name = core.deviceName,
-                token = token.ifBlank { core.token.value },
+                // Only the token from the scanned code (the owner's) can skip
+                // its prompt. Sending our own token here was meaningless and
+                // could even match a third phone by accident.
+                token = token,
                 publicKey = core.publicKeyB64,
                 versionCode = BuildConfig.VERSION_CODE,
                 port = myPort,
@@ -342,7 +345,14 @@ class TransferClient(private val core: Core) {
             val ack = runCatching {
                 json.decodeFromString(HelloAck.serializer(), String(ackRaw, Charsets.UTF_8))
             }.getOrNull() ?: return null
-            if (!ack.ok || ack.publicKey.isBlank() || ack.id.isBlank()) return null
+            if (!ack.ok) {
+                // The other phone answered no (its user declined the prompt):
+                // tell the caller so it stops retrying instead of nagging.
+                // "pending" only means the prompt is still open: keep waiting.
+                if (ack.reason == "pairing") runCatching { onDeclined() }
+                return null
+            }
+            if (ack.publicKey.isBlank() || ack.id.isBlank()) return null
 
             val serverPort = ack.port.takeIf { it in 1024..65535 } ?: connectedPort
             val salt = Crypto.sha256(

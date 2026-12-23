@@ -173,6 +173,18 @@ fun ScanScreen(
         ActivityResultContracts.RequestPermission()
     ) { result -> granted = result }
 
+    // Tapping a nearby device needs one tap on the other phone ("اجازه بده").
+    // Say so while waiting instead of leaving the user staring at "در حال اتصال…".
+    LaunchedEffect(p2pConnecting) {
+        val hint = "روی گوشی مقابل پنجرهٔ «اجازه بده» باز است؛ آن را بزن."
+        if (p2pConnecting == null) {
+            if (notice == hint) notice = null
+            return@LaunchedEffect
+        }
+        delay(5000)
+        if (p2pConnecting != null) notice = hint
+    }
+
     val p2pLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { ok ->

@@ -71,6 +71,21 @@ class WifiDirect(context: Context) {
     private var groupAttemptAt = 0L
     private var groupRetry: Runnable? = null
 
+    /**
+     * True from the moment this phone drops its own group to join the other
+     * phone until the new group comes up. The removal broadcast must not be
+     * reported as a lost connection: the join waiting for it would abort
+     * before Wi-Fi Direct even starts the new group (the old bug that made
+     * every scan fail when both phones had prepared their own group).
+     */
+    private var leavingGroupForJoin = false
+
+    /** Gives up a connect request that was accepted but never formed a group. */
+    private var connectWatchdog: Runnable? = null
+
+    /** Asks the system for the group state while a connect is pending. */
+    private var connectPoll: Runnable? = null
+
     private val _state = MutableStateFlow(WifiDirectState(supported = manager != null))
     val state: StateFlow<WifiDirectState> = _state.asStateFlow()
 
@@ -298,6 +313,7 @@ class WifiDirect(context: Context) {
 
     private fun applyInfo(info: WifiP2pInfo?) {
         val formed = info?.groupFormed == true
+        Net.p2pGroupActive = formed
         val previousFormed = _state.value.groupFormed
         if (!formed) {
             if (previousFormed) {
@@ -309,7 +325,13 @@ class WifiDirect(context: Context) {
                     registered = false,
                     message = null
                 )
-                onGroupLost?.invoke()
+                if (leavingGroupForJoin) {
+                    // We removed our own group on purpose to join the other
+                    // phone: this removal is not a lost connection.
+                    leavingGroupForJoin = false
+                } else {
+                    onGroupLost?.invoke()
+                }
             }
             return
         }
@@ -317,7 +339,9 @@ class WifiDirect(context: Context) {
         val ownerIp = info?.groupOwnerAddress?.hostAddress
         val owner = info?.isGroupOwner == true
         groupAttempts = 0
+        leavingGroupForJoin = false
         groupRetry?.let { handler.removeCallbacks(it) }
+        clearConnectWatchdog()
         _state.value = _state.value.copy(
             groupFormed = true,
             groupOwner = owner,
@@ -417,14 +441,11 @@ class WifiDirect(context: Context) {
     fun joinGroup(address: String, name: String = "", onResult: (Boolean) -> Unit = {}) {
         if (!validateForConnect(onResult)) return
         val st = _state.value
-        if (address.isBlank() && name.isBlank()) {
-            _state.value = _state.value.copy(message = "نشانی گوشی مقابل معلوم نیست")
-            onResult(false)
-            return
-        }
         if (st.groupFormed) {
             // A leftover group from an earlier attempt (or our own old group
             // when this phone just showed its code) blocks a new connect.
+            // It is removed on purpose: do not report that as a lost link.
+            leavingGroupForJoin = true
             removeGroupThen(800) { startConnectFlow(address, name, onResult) }
         } else {
             startConnectFlow(address, name, onResult)
@@ -465,13 +486,95 @@ class WifiDirect(context: Context) {
     private fun removeGroupThen(delayMs: Long, then: () -> Unit) {
         val m = manager ?: return
         val c = ensureChannel() ?: return
-        val run = Runnable { then() }
+        val run = Runnable {
+            // The old group is gone by now: forget it locally so the next
+            // group always counts as a new formation even when the removal
+            // broadcast is late or was dropped by the vendor.
+            if (_state.value.groupFormed) {
+                _state.value = _state.value.copy(
+                    groupFormed = false,
+                    groupOwner = false,
+                    ownerIp = null,
+                    selfIp = null,
+                    registered = false,
+                    message = null
+                )
+            }
+            Net.p2pGroupActive = false
+            then()
+        }
         runCatching {
             m.removeGroup(c, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() { handler.postDelayed(run, delayMs) }
                 override fun onFailure(reason: Int) { handler.postDelayed(run, delayMs) }
             })
         }.onFailure { handler.postDelayed(run, delayMs) }
+    }
+
+    /** Drops the current connect request if no group is up within [delayMs]. */
+    private fun scheduleConnectWatchdog(delayMs: Long, onTimeout: () -> Unit) {
+        val m = manager
+        val c = ensureChannel()
+        clearConnectWatchdog()
+        // A vendor may drop the "connection changed" broadcast; asking the
+        // system every so often is what makes the join notice the group.
+        val poll = object : Runnable {
+            override fun run() {
+                if (connectPoll !== this) return
+                if (_state.value.groupFormed) {
+                    connectPoll = null
+                    return
+                }
+                pollGroupFormed()
+                if (connectPoll === this) handler.postDelayed(this, 1500)
+            }
+        }
+        connectPoll = poll
+        handler.postDelayed(poll, 1500)
+        val run = Runnable {
+            connectWatchdog = null
+            clearConnectPoll()
+            if (_state.value.groupFormed) return@Runnable
+            // The request was accepted by the framework but the other phone
+            // never completed it (busy radio, peer out of range, stale
+            // address). Clear it so the next try is not rejected as BUSY.
+            if (m != null && c != null) {
+                runCatching { m.cancelConnect(c, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() = Unit
+                    override fun onFailure(reason: Int) = Unit
+                }) }
+            }
+            handler.postDelayed({ onTimeout() }, 700)
+        }
+        connectWatchdog = run
+        handler.postDelayed(run, delayMs)
+    }
+
+    private fun clearConnectPoll() {
+        connectPoll?.let { handler.removeCallbacks(it) }
+        connectPoll = null
+    }
+
+    /**
+     * Asks the system whether the group has formed, and only reports a
+     * positive answer. A late "not formed" reply from an earlier query must
+     * not tear down a group that has just come up.
+     */
+    private fun pollGroupFormed() {
+        val m = manager ?: return
+        val c = ensureChannel() ?: return
+        if (!hasPermission(appContext)) return
+        runCatching {
+            m.requestConnectionInfo(c) { info: WifiP2pInfo? ->
+                if (info?.groupFormed == true) applyInfo(info)
+            }
+        }
+    }
+
+    private fun clearConnectWatchdog() {
+        connectWatchdog?.let { handler.removeCallbacks(it) }
+        connectWatchdog = null
+        clearConnectPoll()
     }
 
     private fun connectAttempt(
@@ -484,6 +587,7 @@ class WifiDirect(context: Context) {
         val m = manager ?: run { onResult(false); return }
         val c = ensureChannel() ?: run { onResult(false); return }
         if (!hasPermission(appContext)) { onResult(false); return }
+        clearConnectWatchdog()
         runCatching {
             val config = WifiP2pConfig().apply {
                 deviceAddress = address
@@ -495,6 +599,16 @@ class WifiDirect(context: Context) {
             m.connect(c, config, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
                     _state.value = _state.value.copy(message = "در حال اتصال…")
+                    scheduleConnectWatchdog(10_000) {
+                        if (attempt < 3) {
+                            connectAttempt(address, name, attempt + 1, triedDiscovery, onResult)
+                        } else if (!triedDiscovery) {
+                            discoverFor(address, name, onResult)
+                        } else {
+                            _state.value = _state.value.copy(message = "گوشی مقابل جواب نداد")
+                            onResult(false)
+                        }
+                    }
                 }
 
                 override fun onFailure(reason: Int) {
@@ -531,6 +645,7 @@ class WifiDirect(context: Context) {
     private fun discoverFor(address: String, name: String, onResult: (Boolean) -> Unit) {
         if (manager == null || ensureChannel() == null) { onResult(false); return }
         if (!Net.wifiEnabled(appContext) || !hasPermission(appContext)) { onResult(false); return }
+        clearConnectWatchdog()
         _state.value = _state.value.copy(message = "در حال جست‌وجوی گوشی مقابل…")
         discoverOnce()
         var round = 0
@@ -590,9 +705,12 @@ class WifiDirect(context: Context) {
     fun removeGroup() {
         val m = manager ?: return
         val c = ensureChannel() ?: return
+        clearConnectWatchdog()
         runCatching {
             m.removeGroup(c, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
+                    leavingGroupForJoin = false
+                    Net.p2pGroupActive = false
                     _state.value = _state.value.copy(
                         groupFormed = false,
                         groupOwner = false,
@@ -612,6 +730,7 @@ class WifiDirect(context: Context) {
     fun cancelConnect() {
         val m = manager ?: return
         val c = ensureChannel() ?: return
+        clearConnectWatchdog()
         runCatching {
             m.cancelConnect(c, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {

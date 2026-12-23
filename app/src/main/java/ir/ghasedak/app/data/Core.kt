@@ -96,7 +96,9 @@ class Core(val context: Context) {
         private const val TOKEN_TTL_MS = 10 * 60 * 1000L
         private const val TOKEN_ROTATE_MS = 5 * 60 * 1000L
         private const val P2P_OWNER_IP = "192.168.49.1"
-        private const val P2P_LINK_TIMEOUT_MS = 35_000L
+        private const val P2P_LINK_TIMEOUT_MS = 45_000L
+        /** A tap in the nearby list waits for the other phone's "allow"? dialog. */
+        private const val P2P_NEARBY_LINK_TIMEOUT_MS = 110_000L
         private const val CONNECTED_KEEP_MS = 15 * 60 * 1000L
 
         /** Fixed id of the built-in channel that carries قاصدک's own updates. */
@@ -416,7 +418,9 @@ class Core(val context: Context) {
         // Set before any group can form: this used to race with the first
         // connection and the scan silently failed to register.
         wifiDirect.onGroupFormed = { info, _ ->
-            Net.bindProcessToLocalNetwork(context)
+            // Off the main thread: reading the interface list and changing
+            // the process network binding are socket-level operations.
+            scope.launch(Dispatchers.IO) { runCatching { Net.bindProcessToLocalNetwork(context) } }
             if (!info.isGroupOwner) {
                 val ownerIp = info.groupOwnerAddress?.hostAddress ?: P2P_OWNER_IP
                 scope.launch { registerWithGroupOwner(ownerIp) }
@@ -434,7 +438,12 @@ class Core(val context: Context) {
         // Keep the nearby Wi-Fi Direct list fresh while the radio is usable:
         // every phone with Ghasedak open shows up around us without a router.
         scope.launch {
-            wifiDirect.state.collect { st -> _p2pNearby.value = st.peers }
+            wifiDirect.state.collect { st ->
+                _p2pNearby.value = st.peers
+                // Kept in Net too: while a group is up the process must not
+                // stay pinned to another Wi-Fi network or the SIM.
+                Net.p2pGroupActive = st.groupFormed
+            }
         }
         scope.launch {
             while (true) {
@@ -952,6 +961,14 @@ class Core(val context: Context) {
     }
 
     /**
+     * True while the "allow this phone to connect?" prompt for [peerId] is
+     * still on screen. A second hello from the same phone in that window is
+     * not a refusal by the user; it only has to wait for the same answer.
+     */
+    fun isPairingPending(peerId: String): Boolean =
+        _pairRequests.value.any { it.peerId == peerId }
+
+    /**
      * Asked when a device without a valid token wants to connect. Tapping a
      * device in the list is enough then; no QR needs to change hands.
      */
@@ -1253,7 +1270,7 @@ class Core(val context: Context) {
                 for (peer in candidates.values) {
                     val key = peer.ip + ":" + peer.port
                     val last = checked[key] ?: 0L
-                    if (now - last < 2500) continue
+                    if (now - last < 4000) continue
                     checked[key] = now
                     val found = runCatching { engine.probe(peer, clean) }.getOrNull()
                     if (found != null) {
@@ -1461,11 +1478,18 @@ class Core(val context: Context) {
      * is sent along, so the owner accepts without asking anything.
      */
     private suspend fun registerWithGroupOwner(ownerIp: String) {
+        // Must happen before the first socket: while a group is up the
+        // process has to be off any other network binding. Otherwise packets
+        // for 192.168.49.1 leave through the SIM or the old Wi-Fi and the
+        // owner never hears the hello - the "found the phone, could not
+        // connect" bug.
+        withContext(Dispatchers.IO) { runCatching { Net.bindProcessToLocalNetwork(context) } }
         val token = pendingP2pToken
         repeat(24) {
             if (!wifiDirect.state.value.groupFormed) return
+            var declined = false
             val owner = withContext(Dispatchers.IO) {
-                runCatching { engine.registerAt(ownerIp, token) }.getOrNull()
+                runCatching { engine.registerAt(ownerIp, token) { declined = true } }.getOrNull()
             }
             if (owner != null) {
                 pendingP2pToken = ""
@@ -1485,6 +1509,15 @@ class Core(val context: Context) {
                     // tab path has nobody else to announce for it.
                     announceLink(fresh.id, fresh.name, incoming = false)
                 }
+                return
+            }
+            // No token (a tap in the nearby list): the other phone's user
+            // just tapped "decline" in the "allow?" dialog. Asking again right
+            // away would only nag, so this attempt ends here.
+            if (declined) {
+                pendingP2pToken = ""
+                wifiDirect.setMessage("گوشی مقابل اجازه نداد؛ اگر پنجره‌ای باز شد «اجازه بده» را بزن و دوباره امتحان کن")
+                pendingP2pLink?.complete(null)
                 return
             }
             delay(1000)
@@ -1658,7 +1691,7 @@ class Core(val context: Context) {
         //    what [QrPayload.link] said. The code may have been made a moment
         //    before the other phone's group came up, so its label can be
         //    stale; the fields themselves are what matter.
-        val canP2p = payload.p2p.isNotBlank() || payload.pn.isNotBlank()
+        val canP2p = payload.p2p.isNotBlank() || payload.pn.isNotBlank() || payload.link == "p2p"
         val canHotspot = payload.hs.isNotBlank()
         if ((canP2p || canHotspot) && !WifiDirect.hasPermission(context)) {
             return QrConnectResult.NeedPermission
@@ -1765,7 +1798,10 @@ class Core(val context: Context) {
         }
         var connected: PeerDevice? = null
         try {
-            connected = withTimeoutOrNull(P2P_LINK_TIMEOUT_MS) { link.await() }
+            // Without a token the other phone waits for its user to tap
+            // "allow", so the window has to cover that dialog too.
+            val waitMs = if (token.isBlank()) P2P_NEARBY_LINK_TIMEOUT_MS else P2P_LINK_TIMEOUT_MS
+            connected = withTimeoutOrNull(waitMs) { link.await() }
         } finally {
             withContext(NonCancellable) {
                 if (pendingP2pLink === link) pendingP2pLink = null
