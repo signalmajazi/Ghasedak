@@ -11,6 +11,7 @@ import ir.ghasedak.app.core.FileMeta
 import ir.ghasedak.app.core.Fmt
 import ir.ghasedak.app.core.GroupInvite
 import ir.ghasedak.app.core.QrPayload
+import ir.ghasedak.app.core.TextMsg
 import ir.ghasedak.app.core.UpdateMeta
 import ir.ghasedak.app.net.Discovery
 import ir.ghasedak.app.net.DiscoveryPacket
