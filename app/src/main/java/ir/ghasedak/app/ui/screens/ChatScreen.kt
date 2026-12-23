@@ -3,8 +3,8 @@ package ir.ghasedak.app.ui.screens
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -30,11 +30,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.EmojiEmotions
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -54,6 +59,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -62,6 +69,7 @@ import ir.ghasedak.app.core.Fmt
 import ir.ghasedak.app.data.ChatMessage
 import ir.ghasedak.app.data.Core
 import ir.ghasedak.app.data.Direction
+import ir.ghasedak.app.data.Group
 import ir.ghasedak.app.data.PeerDevice
 import ir.ghasedak.app.data.TransferItem
 import ir.ghasedak.app.data.TransferStatus
@@ -71,16 +79,65 @@ import ir.ghasedak.app.ui.components.GCard
 import ir.ghasedak.app.ui.components.SoftPill
 import ir.ghasedak.app.ui.theme.LocalG
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
-/** One row of the chat: either a text message or a transferred file. */
+/** One row of the chat: a text message, a transferred file or a day divider. */
 private data class ChatEntry(
     val key: String,
     val at: Long,
     val message: ChatMessage? = null,
-    val file: TransferItem? = null
+    val file: TransferItem? = null,
+    val day: String = ""
 )
+
+/** A conversation shown in the horizontal picker (a device or a group). */
+private data class Conversation(
+    val key: String,
+    val title: String,
+    val online: Boolean,
+    val subtitle: String,
+    val unread: Int,
+    val preview: String,
+    val isGroup: Boolean,
+    val lastAt: Long
+)
+
+private fun onlineLabel(connected: Boolean, method: String): String = when {
+    connected && method.isNotBlank() -> "متصل با " + linkMethodLabel(method)
+    connected -> "متصل"
+    else -> "آفلاین"
+}
+
+private fun dayFormat(): SimpleDateFormat = SimpleDateFormat("yyyyMMdd", Locale.US)
+
+private fun dayLabel(at: Long): String {
+    if (at <= 0L) return ""
+    return runCatching {
+        val now = Calendar.getInstance()
+        val today = dayFormat().format(now.time)
+        now.add(Calendar.DAY_OF_YEAR, -1)
+        val yesterday = dayFormat().format(now.time)
+        val key = dayFormat().format(Date(at))
+        when (key) {
+            today -> "امروز"
+            yesterday -> "دیروز"
+            else -> Fmt.fa(SimpleDateFormat("yyyy/MM/dd", Locale.US).format(Date(at)))
+        }
+    }.getOrDefault("")
+}
+
+private fun lastSeenLabel(lastSeen: Long): String {
+    if (lastSeen <= 0L) return ""
+    val diff = System.currentTimeMillis() - lastSeen
+    return when {
+        diff < 60_000L -> "همین حالا"
+        diff < 3_600_000L -> Fmt.fa("${diff / 60_000L} دقیقه پیش")
+        diff < 86_400_000L -> Fmt.fa("${diff / 3_600_000L} ساعت پیش")
+        else -> Fmt.fa(SimpleDateFormat("yyyy/MM/dd", Locale.US).format(Date(lastSeen)))
+    }
+}
 
 @Composable
 fun ChatScreen(
@@ -95,6 +152,13 @@ fun ChatScreen(
     val methods by core.linkMethods.collectAsStateWithLifecycle()
     val chat by core.chat.collectAsStateWithLifecycle()
     val transfers by core.transfers.collectAsStateWithLifecycle()
+    val state by core.state.collectAsStateWithLifecycle()
+    val unread by core.unreadChatCounts.collectAsStateWithLifecycle()
+    val clipboard = LocalClipboardManager.current
+
+    val groups = state.groups
+
+    fun isOnline(id: String): Boolean = sessions.containsKey(id) || linked.containsKey(id)
 
     var selectedId by remember {
         mutableStateOf(presetPeerId.ifBlank { core.unreadChatPeer.value })
@@ -102,39 +166,134 @@ fun ChatScreen(
     LaunchedEffect(presetPeerId) {
         if (presetPeerId.isNotBlank()) selectedId = presetPeerId
     }
-    // Opening a conversation clears its unread dot; leaving the screen stops
-    // marking messages as read.
+
+    val conversations: List<Conversation> = remember(
+        peers, groups, chat, unread, sessions, linked, state.knownPeers, transfers
+    ) {
+        val out = mutableListOf<Conversation>()
+        // Devices: everyone online plus everyone we have ever chatted with.
+        val devices = LinkedHashMap<String, String>()
+        peers.values.forEach { devices[it.id] = it.name }
+        chat.forEach { m ->
+            if (!m.peerId.startsWith("g:") && !devices.containsKey(m.peerId)) {
+                val known = state.knownPeers.firstOrNull { it.id == m.peerId }
+                devices[m.peerId] = known?.name ?: m.peerName.ifBlank { "دستگاه" }
+            }
+        }
+        devices.forEach { (id, name) ->
+            val last = chat.lastOrNull { it.peerId == id }
+            val lastAt = last?.at
+                ?: transfers.lastOrNull { it.peerId == id && it.kind != "update" && it.groupId.isNullOrBlank() }?.createdAt
+                ?: 0L
+            val preview = last?.let { (if (it.fromMe) "شما: " else "") + it.text } ?: ""
+            out.add(
+                Conversation(
+                    key = id,
+                    title = name,
+                    online = isOnline(id),
+                    subtitle = if (isOnline(id)) "متصل" else lastSeenLabel(peers[id]?.lastSeen ?: 0L),
+                    unread = unread[id] ?: 0,
+                    preview = preview,
+                    isGroup = false,
+                    lastAt = lastAt
+                )
+            )
+        }
+        // Groups are always listed so a group conversation can be opened even
+        // before the first message.
+        groups.forEach { g ->
+            val key = core.groupKey(g.id)
+            val last = chat.lastOrNull { it.peerId == key }
+            val onlineCount = g.memberIds.count { it != core.deviceId && isOnline(it) }
+            val preview = last?.let { m ->
+                val who = if (m.fromMe) "شما" else m.senderName.ifBlank { m.peerName }
+                "$who: ${m.text}"
+            } ?: ""
+            out.add(
+                Conversation(
+                    key = key,
+                    title = g.name,
+                    online = onlineCount > 0,
+                    subtitle = Fmt.fa("${g.memberIds.size} عضو · $onlineCount آنلاین"),
+                    unread = unread[key] ?: 0,
+                    preview = preview,
+                    isGroup = true,
+                    lastAt = last?.at ?: 0L
+                )
+            )
+        }
+        out.sortWith(
+            compareByDescending<Conversation> { it.unread > 0 }
+                .thenByDescending { it.online }
+                .thenByDescending { it.lastAt }
+                .thenBy { it.title }
+        )
+        out
+    }
+
+    // Opening a conversation clears its unread badge; leaving the screen stops
+    // counting it as visible.
     DisposableEffect(selectedId) {
         core.setChatVisible(selectedId)
         onDispose { core.setChatVisible("") }
     }
-    val peerList = peers.values.sortedWith(
-        compareByDescending<PeerDevice> {
-            sessions.containsKey(it.id) || linked.containsKey(it.id)
-        }.thenBy { it.name }
-    )
-    LaunchedEffect(peerList.map { it.id }) {
-        if (selectedId.isBlank() && peerList.isNotEmpty()) {
-            selectedId = peerList.first().id
+    LaunchedEffect(conversations.map { it.key }) {
+        if (selectedId.isBlank() && conversations.isNotEmpty()) {
+            selectedId = conversations.first().key
         }
     }
 
-    val selected: PeerDevice? = peers[selectedId] ?: if (selectedId.isNotBlank()) {
-        runCatching { core.resolvePeer(selectedId) }.getOrNull()
+    val selectedGroup: Group? = groups.firstOrNull { core.groupKey(it.id) == selectedId }
+    val selectedPeer: PeerDevice? = if (selectedGroup == null) {
+        peers[selectedId] ?: if (selectedId.isNotBlank()) {
+            runCatching { core.resolvePeer(selectedId) }.getOrNull()
+        } else null
     } else null
-    val connected = selected != null &&
-        (sessions.containsKey(selected.id) || linked.containsKey(selected.id))
-    val method = methods[selected?.id.orEmpty()].orEmpty()
 
-    val entries: List<ChatEntry> = remember(chat, transfers, selectedId) {
-        if (selectedId.isBlank()) emptyList() else {
-            val msgs = chat.filter { it.peerId == selectedId }.map {
-                ChatEntry(key = "m-" + it.id, at = it.at, message = it)
+    val connected = if (selectedGroup != null) {
+        selectedGroup.memberIds.any { it != core.deviceId && isOnline(it) }
+    } else {
+        selectedPeer != null && isOnline(selectedPeer.id)
+    }
+    val method = methods[selectedPeer?.id.orEmpty()].orEmpty()
+    val groupOnline = selectedGroup?.memberIds?.count { it != core.deviceId && isOnline(it) } ?: 0
+
+    var query by remember { mutableStateOf("") }
+    var searching by remember { mutableStateOf(false) }
+
+    val entries: List<ChatEntry> = remember(chat, transfers, selectedId, selectedGroup?.id, query) {
+        if (selectedId.isBlank()) {
+            emptyList()
+        } else {
+            val msgs = chat.filter { it.peerId == selectedId }
+                .map { ChatEntry("m-" + it.id, it.at, message = it) }
+            val files = if (selectedGroup != null) {
+                transfers
+                    .filter { it.groupId == selectedGroup.id && it.kind != "update" }
+                    .map { ChatEntry("f-" + it.id, it.createdAt, file = it) }
+            } else {
+                transfers
+                    .filter { it.peerId == selectedId && it.kind != "update" && it.groupId.isNullOrBlank() }
+                    .map { ChatEntry("f-" + it.id, it.createdAt, file = it) }
             }
-            val files = transfers
-                .filter { it.peerId == selectedId && it.kind != "update" }
-                .map { ChatEntry(key = "f-" + it.id, at = it.createdAt, file = it) }
-            (msgs + files).sortedBy { it.at }
+            val all = (msgs + files).sortedBy { it.at }
+            val q = query.trim()
+            val filtered = if (q.isEmpty()) all else all.filter { e ->
+                val body = e.message?.text ?: e.file?.fileName ?: ""
+                body.contains(q, ignoreCase = true) ||
+                    (e.message?.senderName?.contains(q, ignoreCase = true) == true)
+            }
+            val withDays = mutableListOf<ChatEntry>()
+            var lastDay = ""
+            filtered.forEach { e ->
+                val dk = if (e.at > 0L) dayFormat().format(Date(e.at)) else ""
+                if (dk.isNotEmpty() && dk != lastDay) {
+                    withDays.add(ChatEntry("d-" + dk + "-" + withDays.size, e.at, day = dayLabel(e.at)))
+                    lastDay = dk
+                }
+                withDays.add(e)
+            }
+            withDays
         }
     }
 
@@ -146,37 +305,47 @@ fun ChatScreen(
     }
 
     var text by remember { mutableStateOf("") }
-    var deleteTarget by remember { mutableStateOf<ChatMessage?>(null) }
+    var replyTarget by remember { mutableStateOf<ChatMessage?>(null) }
+    var actionTarget by remember { mutableStateOf<ChatMessage?>(null) }
+    var clearOpen by remember { mutableStateOf(false) }
+    var emojiBar by remember { mutableStateOf(false) }
     val fileRequests by core.fileRequests.collectAsStateWithLifecycle()
     var requestDialog by remember { mutableStateOf(false) }
     var requestText by remember { mutableStateOf("") }
     var pendingRequestId by remember { mutableStateOf<String?>(null) }
 
+    LaunchedEffect(selectedId) {
+        replyTarget = null
+        text = ""
+        query = ""
+        searching = false
+    }
+
     // Opening a conversation (or a new message arriving while it is open)
     // sends a read receipt so the other side sees «خوانده شد».
     val lastIncomingId = chat.lastOrNull { it.peerId == selectedId && !it.fromMe }?.id
     LaunchedEffect(selectedId, lastIncomingId, connected) {
-        if (connected && selectedId.isNotBlank()) core.notifyChatRead(selected)
+        if (!connected || selectedId.isBlank()) return@LaunchedEffect
+        if (selectedGroup != null) {
+            core.notifyGroupChatRead(selectedGroup)
+        } else {
+            core.notifyChatRead(selectedPeer)
+        }
     }
 
-    val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        val target = selected ?: return@rememberLauncherForActivityResult
-        runCatching {
-            uris.forEach {
-                core.context.contentResolver.takePersistableUriPermission(
-                    it, Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            }
-        }
-        val files = uris.mapNotNull { core.describe(it) }
-        if (files.isNotEmpty()) {
+    fun sendPickedFiles(files: List<ir.ghasedak.app.data.OutgoingFile>) {
+        if (files.isEmpty()) return
+        if (selectedGroup != null) {
+            core.sendGroupFiles(selectedGroup, files)
+        } else {
+            val target = selectedPeer ?: return
             core.sendOutgoing(files, listOf(target))
             pendingRequestId?.let { core.dismissFileRequest(it) }
             pendingRequestId = null
         }
     }
-    val pickImages = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        val target = selected ?: return@rememberLauncherForActivityResult
+
+    val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         runCatching {
             uris.forEach {
                 core.context.contentResolver.takePersistableUriPermission(
@@ -184,8 +353,33 @@ fun ChatScreen(
                 )
             }
         }
-        val files = uris.mapNotNull { core.describe(it) }
-        if (files.isNotEmpty()) core.sendOutgoing(files, listOf(target))
+        sendPickedFiles(uris.mapNotNull { core.describe(it) })
+    }
+    val pickImages = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        runCatching {
+            uris.forEach {
+                core.context.contentResolver.takePersistableUriPermission(
+                    it, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+        }
+        sendPickedFiles(uris.mapNotNull { core.describe(it) })
+    }
+
+    fun sendCurrent() {
+        val message = text.trim()
+        if (message.isEmpty()) return
+        val reply = replyTarget
+        val replyId = reply?.id.orEmpty()
+        val replyPreview = reply?.text?.take(80).orEmpty()
+        if (selectedGroup != null) {
+            core.sendGroupChat(selectedGroup, message, replyId, replyPreview)
+        } else {
+            val target = selectedPeer ?: return
+            core.sendChat(target, message, replyId, replyPreview)
+        }
+        text = ""
+        replyTarget = null
     }
 
     Column(
@@ -202,32 +396,72 @@ fun ChatScreen(
         ) {
             Column(Modifier.weight(1f)) {
                 Text("چت", style = MaterialTheme.typography.headlineMedium, color = c.text)
-                if (selected != null) {
-                    Text(
-                        Fmt.ltr(selected.name) + " · " + when {
-                            connected && method.isNotBlank() -> "متصل با " + linkMethodLabel(method)
-                            connected -> "متصل"
-                            else -> "آفلاین"
-                        },
+                when {
+                    selectedGroup != null -> Text(
+                        selectedGroup.name + " · " + Fmt.fa("${selectedGroup.memberIds.size} عضو") +
+                            " · " + Fmt.fa("$groupOnline آنلاین"),
                         style = MaterialTheme.typography.labelSmall,
                         color = if (connected) c.success else c.muted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                } else {
-                    Text(
+                    selectedPeer != null -> {
+                        val offlineSeen = lastSeenLabel(selectedPeer.lastSeen)
+                        val line = Fmt.ltr(selectedPeer.name) + " · " + onlineLabel(connected, method) +
+                            if (!connected && offlineSeen.isNotBlank()) " · آخرین بازدید: $offlineSeen" else ""
+                        Text(
+                            line,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (connected) c.success else c.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    else -> Text(
                         "متن، عکس و فایل را مستقیم در چت بفرست",
                         style = MaterialTheme.typography.labelSmall,
                         color = c.muted
                     )
                 }
             }
-            if (selected != null && connected) {
+            if (selectedId.isNotBlank() && entries.any { it.message != null || it.file != null }) {
+                IconButton(onClick = {
+                    searching = !searching
+                    if (!searching) query = ""
+                }) {
+                    Icon(
+                        if (searching) Icons.Rounded.Close else Icons.Rounded.Search,
+                        "جستجو",
+                        tint = if (searching) c.primary else c.muted,
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
+                IconButton(onClick = { clearOpen = true }) {
+                    Icon(Icons.Rounded.DeleteSweep, "پاک کردن گفت‌وگو", tint = c.muted, modifier = Modifier.size(21.dp))
+                }
+            }
+            if (selectedPeer != null && connected) {
                 SoftPill(text = linkMethodLabel(method), color = c.success)
+            } else if (selectedGroup != null && connected) {
+                SoftPill(text = "گروه", color = c.accent)
             }
         }
 
-        if (peerList.isNotEmpty()) {
+        if (searching) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = { Text("جستجو در پیام‌ها…") },
+                singleLine = true,
+                leadingIcon = { Icon(Icons.Rounded.Search, null, tint = c.muted, modifier = Modifier.size(18.dp)) },
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 4.dp)
+            )
+        }
+
+        if (conversations.isNotEmpty()) {
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -235,40 +469,75 @@ fun ChatScreen(
                     .padding(horizontal = 18.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                peerList.forEach { peer ->
-                    val active = peer.id == selectedId
-                    val online = sessions.containsKey(peer.id) || linked.containsKey(peer.id)
-                    Row(
+                conversations.forEach { conv ->
+                    val active = conv.key == selectedId
+                    Column(
                         Modifier
+                            .widthIn(min = 96.dp, max = 190.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(if (active) c.primarySoft else c.surfaceAlt)
                             .clickable {
-                                selectedId = peer.id
+                                selectedId = conv.key
                                 text = ""
                             }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
                     ) {
-                        Box(
-                            Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(if (online) c.success else c.muted)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            Fmt.ltr(peer.name),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (active) c.primary else c.text,
-                            maxLines = 1
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (conv.isGroup) {
+                                Icon(
+                                    Icons.Rounded.Groups, null, tint = if (active) c.primary else c.accent,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            } else {
+                                Box(
+                                    Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(if (conv.online) c.success else c.muted)
+                                )
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                Fmt.ltr(conv.title),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (active) c.primary else c.text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (conv.unread > 0) {
+                                Spacer(Modifier.width(5.dp))
+                                Box(
+                                    Modifier
+                                        .clip(CircleShape)
+                                        .background(c.error)
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                ) {
+                                    Text(
+                                        Fmt.fa(if (conv.unread > 99) "99+" else conv.unread.toString()),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = c.onPrimary
+                                    )
+                                }
+                            }
+                        }
+                        if (conv.preview.isNotBlank()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                conv.preview,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
             Spacer(Modifier.height(8.dp))
         }
 
-        if (selected == null) {
+        if (selectedId.isBlank()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 GCard(padding = 8.dp) {
                     EmptyState(
@@ -299,7 +568,9 @@ fun ChatScreen(
                 }
             }
         } else {
-            if (connected && selected.versionCode in 1 until ir.ghasedak.app.BuildConfig.VERSION_CODE) {
+            if (selectedPeer != null && connected &&
+                selectedPeer.versionCode in 1 until ir.ghasedak.app.BuildConfig.VERSION_CODE
+            ) {
                 GCard(
                     padding = 10.dp,
                     modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp)
@@ -321,9 +592,15 @@ fun ChatScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     EmptyState(
-                        icon = Icons.Rounded.Folder,
-                        title = "هنوز پیامی نیست",
-                        subtitle = "اولین پیام یا فایل را بفرست؛ هر دو طرف آن را همین‌جا می‌بینند."
+                        icon = if (selectedGroup != null) Icons.Rounded.Groups else Icons.Rounded.Folder,
+                        title = if (query.isNotBlank()) "نتیجه‌ای پیدا نشد" else "هنوز پیامی نیست",
+                        subtitle = if (query.isNotBlank()) {
+                            "عبارت دیگری را جستجو کن."
+                        } else if (selectedGroup != null) {
+                            "اولین پیام گروه را بفرست؛ همهٔ عضوها آن را می‌بینند و می‌توانند جواب بدهند."
+                        } else {
+                            "اولین پیام یا فایل را بفرست؛ هر دو طرف آن را همین‌جا می‌بینند."
+                        }
                     )
                 }
             } else {
@@ -334,71 +611,151 @@ fun ChatScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(entries, key = { it.key }) { entry ->
-                        val mine = entry.message?.fromMe
-                            ?: (entry.file?.direction == Direction.OUT)
-                        Box(
-                            Modifier.fillMaxWidth(),
-                            contentAlignment = if (mine) Alignment.CenterEnd else Alignment.CenterStart
-                        ) {
-                            if (entry.message != null) {
-                                TextBubble(
-                                    message = entry.message,
-                                    mine = entry.message.fromMe,
-                                    onLongClick = {
-                                        if (entry.message.fromMe) deleteTarget = entry.message
-                                    }
-                                )
-                            } else if (entry.file != null) {
-                                FileBubble(entry.file, entry.file.direction == Direction.OUT)
+                        if (entry.day.isNotBlank()) {
+                            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                Box(
+                                    Modifier
+                                        .clip(CircleShape)
+                                        .background(c.surfaceAlt)
+                                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        entry.day,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = c.muted
+                                    )
+                                }
+                            }
+                        } else {
+                            val mine = entry.message?.fromMe
+                                ?: (entry.file?.direction == Direction.OUT)
+                            Box(
+                                Modifier.fillMaxWidth(),
+                                contentAlignment = if (mine) Alignment.CenterEnd else Alignment.CenterStart
+                            ) {
+                                val message = entry.message
+                                if (message != null) {
+                                    TextBubble(
+                                        message = message,
+                                        mine = message.fromMe,
+                                        showSender = selectedGroup != null,
+                                        onLongClick = { actionTarget = message }
+                                    )
+                                } else if (entry.file != null) {
+                                    FileBubble(entry.file, entry.file.direction == Direction.OUT)
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // File requests from this peer: accept with one tap.
-            val pending = fileRequests.filter { it.peerId == selectedId }
-            if (pending.isNotEmpty()) {
-                Column(
-                    Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    pending.take(2).forEach { req ->
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(c.primarySoft)
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                Icons.Rounded.Download, null, tint = c.primary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                "درخواست فایل: ${req.text}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = c.text,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 2
-                            )
-                            Text(
-                                "انتخاب فایل",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = c.primary,
-                                modifier = Modifier
-                                    .clickable {
-                                        pendingRequestId = req.id
-                                        pickFiles.launch(arrayOf("*/*"))
-                                    }
-                                    .padding(6.dp)
-                            )
+            // File requests from this peer: accept with one tap (direct chats).
+            if (selectedPeer != null) {
+                val pending = fileRequests.filter { it.peerId == selectedPeer.id }
+                if (pending.isNotEmpty()) {
+                    Column(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        pending.take(2).forEach { req ->
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(c.primarySoft)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Download, null, tint = c.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    "درخواست فایل: ${req.text}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = c.text,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 2
+                                )
+                                Text(
+                                    "انتخاب فایل",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = c.primary,
+                                    modifier = Modifier
+                                        .clickable {
+                                            pendingRequestId = req.id
+                                            pickFiles.launch(arrayOf("*/*"))
+                                        }
+                                        .padding(6.dp)
+                                )
+                            }
                         }
                     }
+                    Spacer(Modifier.height(6.dp))
                 }
-                Spacer(Modifier.height(6.dp))
+            }
+
+            // Quoted message being answered
+            val reply = replyTarget
+            if (reply != null) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 2.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(c.surfaceAlt)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier
+                            .width(3.dp)
+                            .height(30.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(c.primary)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            if (reply.fromMe) "پاسخ به پیام شما" else "پاسخ به " + (reply.senderName.ifBlank { reply.peerName.ifBlank { "پیام" } }),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = c.primary
+                        )
+                        Text(
+                            reply.text,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = c.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(onClick = { replyTarget = null }) {
+                        Icon(Icons.Rounded.Close, "لغو پاسخ", tint = c.muted, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+
+            if (emojiBar) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    listOf("😀", "😂", "❤️", "👍", "🙏", "🔥", "🎉", "😍", "😢", "👌", "🤝", "✨").forEach { emoji ->
+                        Text(
+                            emoji,
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable { text = text + emoji }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
             }
 
             // Composer
@@ -415,16 +772,28 @@ fun ChatScreen(
                 IconButton(onClick = { pickFiles.launch(arrayOf("*/*")) }) {
                     Icon(Icons.Rounded.Folder, "ارسال فایل", tint = c.primary, modifier = Modifier.size(22.dp))
                 }
-                IconButton(onClick = {
-                    requestText = ""
-                    requestDialog = true
-                }) {
-                    Icon(Icons.Rounded.Download, "درخواست فایل", tint = c.muted, modifier = Modifier.size(22.dp))
+                if (selectedPeer != null) {
+                    IconButton(onClick = {
+                        requestText = ""
+                        requestDialog = true
+                    }) {
+                        Icon(Icons.Rounded.Download, "درخواست فایل", tint = c.muted, modifier = Modifier.size(22.dp))
+                    }
+                }
+                IconButton(onClick = { emojiBar = !emojiBar }) {
+                    Icon(
+                        Icons.Rounded.EmojiEmotions,
+                        "ایموجی",
+                        tint = if (emojiBar) c.primary else c.muted,
+                        modifier = Modifier.size(22.dp)
+                    )
                 }
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it },
-                    placeholder = { Text("پیام بنویس…") },
+                    placeholder = {
+                        Text(if (selectedGroup != null) "پیام به گروه…" else "پیام بنویس…")
+                    },
                     shape = RoundedCornerShape(20.dp),
                     singleLine = false,
                     maxLines = 4,
@@ -433,14 +802,7 @@ fun ChatScreen(
                 )
                 Spacer(Modifier.width(6.dp))
                 IconButton(
-                    onClick = {
-                        val target = selected ?: return@IconButton
-                        val message = text.trim()
-                        if (message.isNotEmpty()) {
-                            core.sendChat(target, message)
-                            text = ""
-                        }
-                    },
+                    onClick = { sendCurrent() },
                     enabled = text.isNotBlank()
                 ) {
                     Icon(
@@ -455,7 +817,7 @@ fun ChatScreen(
     }
 
     if (requestDialog) {
-        val target = selected
+        val target = selectedPeer
         AlertDialog(
             onDismissRequest = { requestDialog = false },
             title = { Text("درخواست فایل") },
@@ -490,32 +852,97 @@ fun ChatScreen(
         )
     }
 
-    val pendingDelete = deleteTarget
-    if (pendingDelete != null) {
+    val action = actionTarget
+    if (action != null) {
         AlertDialog(
-            onDismissRequest = { deleteTarget = null },
-            title = { Text("حذف پیام") },
-            text = { Text("این پیام از گفت‌وگوی این گوشی حذف شود؟") },
-            confirmButton = {
-                Text(
-                    "حذف",
-                    color = LocalG.current.error,
-                    modifier = Modifier
-                        .clickable {
-                            core.deleteChat(pendingDelete.id)
-                            deleteTarget = null
+            onDismissRequest = { actionTarget = null },
+            title = { Text("پیام") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    // Quick reactions: one tap sends the emoji as a reply.
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        listOf("❤️", "👍", "😂", "😮", "🙏", "🔥").forEach { emoji ->
+                            Text(
+                                emoji,
+                                style = MaterialTheme.typography.titleLarge,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        actionTarget = null
+                                        val preview = action.text.take(80)
+                                        if (selectedGroup != null) {
+                                            core.sendGroupChat(selectedGroup, emoji, action.id, preview)
+                                        } else {
+                                            selectedPeer?.let {
+                                                core.sendChat(it, emoji, action.id, preview)
+                                            }
+                                        }
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                            )
                         }
-                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                    }
+                    if (action.failed && action.fromMe) {
+                        TextButton(onClick = {
+                            actionTarget = null
+                            if (selectedGroup != null) core.resendChat(action)
+                            else selectedPeer?.let { core.resendChatTo(action, it) } ?: core.resendChat(action)
+                        }) { Text("ارسال مجدد", color = c.primary) }
+                    }
+                    TextButton(onClick = {
+                        replyTarget = action
+                        actionTarget = null
+                    }) { Text("پاسخ", color = c.text) }
+                    TextButton(onClick = {
+                        clipboard.setText(AnnotatedString(action.text))
+                        actionTarget = null
+                    }) { Text("کپی متن", color = c.text) }
+                    TextButton(onClick = {
+                        core.deleteChat(action.id)
+                        actionTarget = null
+                    }) { Text("حذف", color = c.error) }
+                    if (action.text.isNotBlank()) {
+                        Text(
+                            action.text,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.muted,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { actionTarget = null }) { Text("بستن") }
+            }
+        )
+    }
+
+    if (clearOpen) {
+        AlertDialog(
+            onDismissRequest = { clearOpen = false },
+            title = { Text("پاک کردن گفت‌وگو") },
+            text = {
+                Text(
+                    if (selectedGroup != null) "همهٔ پیام‌های این گروه از این گوشی حذف شود؟"
+                    else "همهٔ پیام‌های این گفت‌وگو از این گوشی حذف شود؟"
                 )
             },
+            confirmButton = {
+                TextButton(onClick = {
+                    core.clearChat(selectedId)
+                    clearOpen = false
+                }) { Text("پاک کن", color = c.error) }
+            },
             dismissButton = {
-                Text(
-                    "انصراف",
-                    color = LocalG.current.muted,
-                    modifier = Modifier
-                        .clickable { deleteTarget = null }
-                        .padding(horizontal = 14.dp, vertical = 8.dp)
-                )
+                TextButton(onClick = { clearOpen = false }) { Text("انصراف") }
             }
         )
     }
@@ -533,7 +960,12 @@ fun linkMethodLabel(method: String): String = when (method) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun TextBubble(message: ChatMessage, mine: Boolean, onLongClick: () -> Unit = {}) {
+private fun TextBubble(
+    message: ChatMessage,
+    mine: Boolean,
+    showSender: Boolean = false,
+    onLongClick: () -> Unit = {}
+) {
     val c = LocalG.current
     Column(
         Modifier
@@ -543,6 +975,46 @@ private fun TextBubble(message: ChatMessage, mine: Boolean, onLongClick: () -> U
             .combinedClickable(onClick = {}, onLongClick = onLongClick)
             .padding(horizontal = 12.dp, vertical = 8.dp)
     ) {
+        if (!mine && showSender) {
+            val who = message.senderName.ifBlank { message.peerName }
+            if (who.isNotBlank()) {
+                Text(
+                    Fmt.ltr(who),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = c.accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(2.dp))
+            }
+        }
+        if (message.replyText.isNotBlank()) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(c.surfaceAlt)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    Modifier
+                        .width(3.dp)
+                        .height(22.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(c.primary)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    message.replyText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = c.muted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
         Text(
             message.text,
             style = MaterialTheme.typography.bodyMedium,
@@ -551,9 +1023,10 @@ private fun TextBubble(message: ChatMessage, mine: Boolean, onLongClick: () -> U
         Spacer(Modifier.height(2.dp))
         val status = when {
             !mine -> ""
+            message.sending -> "در حال ارسال… · "
             message.failed -> "ارسال نشد · "
-            message.read -> "خوانده شد · "
-            else -> "ارسال شد · "
+            message.read -> "خوانده شد ✓✓ · "
+            else -> "ارسال شد ✓ · "
         }
         Text(
             (if (mine) "شما · " else "") +
@@ -562,10 +1035,18 @@ private fun TextBubble(message: ChatMessage, mine: Boolean, onLongClick: () -> U
             style = MaterialTheme.typography.labelSmall,
             color = when {
                 message.failed -> c.error
+                mine && message.sending -> c.muted
                 mine && message.read -> c.primary
                 else -> c.muted
             }
         )
+        if (mine && message.failed) {
+            Text(
+                "برای ارسال مجدد روی پیام نگه دار",
+                style = MaterialTheme.typography.labelSmall,
+                color = c.error
+            )
+        }
     }
 }
 
@@ -585,6 +1066,16 @@ private fun FileBubble(item: TransferItem, mine: Boolean) {
             }
             .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
+        if (item.groupName != null && item.groupName.isNotBlank()) {
+            Text(
+                "گروه " + item.groupName,
+                style = MaterialTheme.typography.labelSmall,
+                color = c.accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(2.dp))
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             FileBadge(item.mime, item.fileName, size = 38.dp)
             Spacer(Modifier.width(10.dp))

@@ -251,7 +251,10 @@ class TransferServer(private val core: Core) {
                     name = core.deviceName,
                     publicKey = core.publicKeyB64,
                     versionCode = BuildConfig.VERSION_CODE,
-                    port = core.port
+                    port = core.port,
+                    // Once we accepted this phone, it may call us back
+                    // silently with this token (chat in both directions).
+                    token = core.token.value
                 )
             )
 
@@ -280,7 +283,9 @@ class TransferServer(private val core: Core) {
                 lastSeen = System.currentTimeMillis(),
                 trusted = trusted,
                 fingerprint = Crypto.fingerprint(hello.publicKey),
-                pairToken = existing?.pairToken.orEmpty(),
+                // Remember the caller's own token so we can call it back
+                // without a pairing prompt (the missing half of two-way chat).
+                pairToken = hello.replyToken.ifBlank { existing?.pairToken.orEmpty() },
                 altIps = ((existing?.altIps ?: emptyList()) + listOfNotNull(existing?.ip))
                     .filter { it.isNotBlank() && it != "0.0.0.0" && it != address }
                     .distinct()
@@ -297,7 +302,8 @@ class TransferServer(private val core: Core) {
                 publicKey = hello.publicKey,
                 ip = address,
                 port = peerPort,
-                versionCode = hello.versionCode
+                versionCode = hello.versionCode,
+                pairToken = hello.replyToken
             )
             if (hello.pair) {
                 // The other phone just scanned this phone's QR code or typed
@@ -312,10 +318,15 @@ class TransferServer(private val core: Core) {
         } finally {
             runCatching { wire?.close() }
             runCatching { socket.close() }
-            peerId?.let {
-                active.remove(it)
-                core.sessionClosed(it)
-                TransferService.release(core.context)
+            peerId?.let { id ->
+                // Only drop the channel if it is still the one this handler
+                // owns; a newer connection from the same phone must stay open.
+                val owned = active[id]
+                if (owned == null || owned === wire) {
+                    if (owned === wire) active.remove(id)
+                    core.sessionClosed(id)
+                    TransferService.release(core.context)
+                }
             }
         }
     }
@@ -340,7 +351,21 @@ class TransferServer(private val core: Core) {
                         }.getOrNull() ?: continue
                         val text = msg.text.take(MAX_TEXT_LENGTH)
                         core.addInbox(peer.id, peer.name, text)
-                        core.addChat(peer.id, peer.name, fromMe = false, text = text)
+                        if (msg.groupId.isNotBlank()) {
+                            core.onGroupText(peer, msg)
+                        } else {
+                            core.addChat(
+                                peer.id,
+                                peer.name,
+                                fromMe = false,
+                                text = text,
+                                remoteId = msg.msgId,
+                                senderId = msg.senderId.ifBlank { peer.id },
+                                senderName = msg.senderName.ifBlank { peer.name },
+                                replyTo = msg.replyTo,
+                                replyText = msg.replyText
+                            )
+                        }
                         wire.send(
                             Msg.FILE_ACK,
                             core.json.encodeToString(FileAck.serializer(), FileAck("text", true))
@@ -349,7 +374,14 @@ class TransferServer(private val core: Core) {
 
                     Msg.READ -> {
                         // The other side opened our conversation.
-                        core.markChatRead(peer.id)
+                        val read = runCatching {
+                            core.json.decodeFromString(ReadMsg.serializer(), frame.header)
+                        }.getOrNull()
+                        if (read != null && read.groupId.isNotBlank()) {
+                            core.markChatRead("g:" + read.groupId)
+                        } else {
+                            core.markChatRead(peer.id)
+                        }
                     }
 
                     Msg.REQUEST -> {

@@ -1,6 +1,7 @@
 package ir.ghasedak.app
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -171,6 +172,7 @@ private fun AppRoot(core: Core) {
     val requests by core.requests.collectAsStateWithLifecycle()
     val install by core.pendingInstall.collectAsStateWithLifecycle()
     val unreadChatPeer by core.unreadChatPeer.collectAsStateWithLifecycle()
+    val unreadChatCounts by core.unreadChatCounts.collectAsStateWithLifecycle()
     val pairRequests by core.pairRequests.collectAsStateWithLifecycle()
     val lastLink by core.lastLink.collectAsStateWithLifecycle()
     val transfers by core.transfers.collectAsStateWithLifecycle()
@@ -241,7 +243,8 @@ private fun AppRoot(core: Core) {
                 if (showBar) {
                     GhasedakBottomBar(
                         current = baseRoute,
-                        chatUnread = unreadChatPeer.isNotBlank()
+                        chatUnread = unreadChatPeer.isNotBlank(),
+                        chatUnreadCount = unreadChatCounts.values.sum()
                     ) { target ->
                         // Always land on the tab itself and keep Home at the
                         // bottom of the stack, so Home is reachable from every
@@ -296,9 +299,15 @@ private fun AppRoot(core: Core) {
                     )
                 }
                 composable("groups") {
-                    GroupsScreen(core) { group ->
-                        nav.navigate("send?peers=" + group.memberIds.joinToString(","))
-                    }
+                    GroupsScreen(
+                        core = core,
+                        onSendToGroup = { group ->
+                            nav.navigate("send?peers=" + group.memberIds.joinToString(","))
+                        },
+                        onChatGroup = { group ->
+                            nav.navigate("chat?peer=" + Uri.encode(core.groupKey(group.id)))
+                        }
+                    )
                 }
                 composable("updates") {
                     UpdatesScreen(core, onNeedPeers = { nav.navigate("home") })
@@ -533,6 +542,7 @@ private fun AppRoot(core: Core) {
 private fun GhasedakBottomBar(
     current: String,
     chatUnread: Boolean = false,
+    chatUnreadCount: Int = 0,
     onSelect: (String) -> Unit
 ) {
     val c = LocalG.current
@@ -567,12 +577,27 @@ private fun GhasedakBottomBar(
                         modifier = Modifier.size(21.dp)
                     )
                     if (tab.route == "chat" && chatUnread) {
-                        Box(
-                            Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(c.error)
-                        )
+                        if (chatUnreadCount > 0) {
+                            Box(
+                                Modifier
+                                    .clip(CircleShape)
+                                    .background(c.error)
+                                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                            ) {
+                                Text(
+                                    Fmt.fa(if (chatUnreadCount > 99) "99+" else chatUnreadCount.toString()),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = c.onPrimary
+                                )
+                            }
+                        } else {
+                            Box(
+                                Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(c.error)
+                            )
+                        }
                     }
                 }
                 Spacer(Modifier.height(3.dp))

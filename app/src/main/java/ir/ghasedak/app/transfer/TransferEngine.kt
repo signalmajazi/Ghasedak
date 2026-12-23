@@ -2,6 +2,7 @@ package ir.ghasedak.app.transfer
 
 import android.content.Context
 import android.os.PowerManager
+import ir.ghasedak.app.core.TextMsg
 import ir.ghasedak.app.core.UpdateMeta
 import ir.ghasedak.app.data.Channel
 import ir.ghasedak.app.data.ChannelVersion
@@ -18,6 +19,10 @@ import ir.ghasedak.app.net.TextSendResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -167,8 +172,16 @@ class TransferEngine(private val core: Core) {
         client.register(ownerIp, core.port, token, onDeclined)
 
     /** Sends a read receipt when the user opens a conversation. */
-    fun sendReadNotice(peer: PeerDevice) {
-        scope.launch { client.sendRead(peer) }
+    fun sendReadNotice(peer: PeerDevice, groupId: String = "") {
+        scope.launch {
+            // One quiet retry: right after pairing the first attempt may be
+            // refused while the other phone is still settling its link.
+            if (!client.sendRead(peer, groupId)) {
+                delay(900)
+                val fresh = core.peers.value[peer.id] ?: peer
+                client.sendRead(fresh, groupId)
+            }
+        }
     }
 
     /** Asks a device to send us a particular file. */
@@ -176,24 +189,163 @@ class TransferEngine(private val core: Core) {
         scope.launch { client.sendRequest(peer, text) }
     }
 
-    fun enqueueText(peer: PeerDevice, text: String) {
+    /**
+     * Sends one chat message. When [msgId] is given the bubble already exists
+     * (added as «در حال ارسال…» by Core) and only its state is updated here.
+     */
+    fun enqueueText(
+        peer: PeerDevice,
+        text: String,
+        msgId: String = "",
+        groupId: String = "",
+        groupName: String = "",
+        senderId: String = "",
+        senderName: String = "",
+        originId: String = "",
+        members: List<String> = emptyList(),
+        replyTo: String = "",
+        replyText: String = ""
+    ) {
         scope.launch {
-            var result = client.sendText(peer, text)
-            if (result == TextSendResult.FAILED) {
-                // The device may have moved to another of its addresses; try
-                // once more with what Core knows right now before giving up.
-                val fresh = core.peers.value[peer.id]
-                if (fresh != null && fresh != peer) result = client.sendText(fresh, text)
-            }
-            // A failed line stays visible as «ارسال نشد» instead of vanishing.
-            core.addChat(
-                peer.id,
-                peer.name,
-                fromMe = true,
-                text = text,
-                failed = result == TextSendResult.FAILED,
-                read = result == TextSendResult.READ
+            val result = deliverText(
+                peer, text, msgId, groupId, groupName,
+                senderId, senderName, originId, members, replyTo, replyText
             )
+            if (msgId.isNotBlank()) {
+                core.updateChat(
+                    msgId,
+                    failed = result == TextSendResult.FAILED,
+                    read = result == TextSendResult.READ,
+                    sending = false
+                )
+            } else {
+                // Old send-text screen: no bubble was created beforehand.
+                core.addChat(
+                    peer.id,
+                    peer.name,
+                    fromMe = true,
+                    text = text,
+                    failed = result == TextSendResult.FAILED,
+                    read = result == TextSendResult.READ
+                )
+            }
+        }
+    }
+
+    /**
+     * Tries the peer once, then again with whatever address/port Core knows
+     * right now, then one short retry in case the link was still settling.
+     */
+    private suspend fun deliverText(
+        peer: PeerDevice,
+        text: String,
+        msgId: String,
+        groupId: String,
+        groupName: String,
+        senderId: String,
+        senderName: String,
+        originId: String,
+        members: List<String>,
+        replyTo: String,
+        replyText: String
+    ): TextSendResult {
+        suspend fun attempt(target: PeerDevice): TextSendResult =
+            client.sendText(
+                peer = target,
+                text = text,
+                groupId = groupId,
+                groupName = groupName,
+                senderId = senderId,
+                senderName = senderName,
+                originId = originId,
+                members = members,
+                msgId = msgId,
+                replyTo = replyTo,
+                replyText = replyText
+            )
+        var result = attempt(peer)
+        if (result != TextSendResult.FAILED) return result
+        val fresh = core.peers.value[peer.id] ?: runCatching { core.resolvePeer(peer.id) }.getOrNull()
+        if (fresh != null && (fresh.addresses() != peer.addresses() || fresh.port != peer.port)) {
+            result = attempt(fresh)
+            if (result != TextSendResult.FAILED) return result
+        }
+        delay(TEXT_RETRY_DELAY_MS)
+        val settled = core.peers.value[peer.id] ?: runCatching { core.resolvePeer(peer.id) }.getOrNull() ?: peer
+        return attempt(settled)
+    }
+
+    /** Sends a group chat message to every member in parallel. */
+    fun enqueueGroupText(
+        group: Group,
+        targets: List<PeerDevice>,
+        text: String,
+        msgId: String = "",
+        replyTo: String = "",
+        replyText: String = ""
+    ) {
+        if (targets.isEmpty()) return
+        val senderId = core.deviceId
+        val senderName = core.deviceName
+        val members = group.memberIds
+        scope.launch {
+            val results = coroutineScope {
+                targets.map { peer ->
+                    async {
+                        withTimeoutOrNull(GROUP_SEND_TIMEOUT_MS) {
+                            deliverText(
+                                peer = peer,
+                                text = text,
+                                msgId = msgId,
+                                groupId = group.id,
+                                groupName = group.name,
+                                senderId = senderId,
+                                senderName = senderName,
+                                originId = senderId,
+                                members = members,
+                                replyTo = replyTo,
+                                replyText = replyText
+                            )
+                        } ?: TextSendResult.FAILED
+                    }
+                }.awaitAll()
+            }
+            val anyOk = results.any { it != TextSendResult.FAILED }
+            if (msgId.isNotBlank()) {
+                core.updateChat(msgId, failed = !anyOk, sending = false)
+            }
+        }
+    }
+
+    /**
+     * Forwards a group message once to members that were not the sender. The
+     * original [TextMsg.originId] is kept so a phone never relays a message a
+     * second time (no storms in larger groups).
+     */
+    fun relayGroupText(msg: TextMsg, targets: List<PeerDevice>) {
+        if (targets.isEmpty()) return
+        scope.launch {
+            coroutineScope {
+                targets.forEach { peer ->
+                    launch {
+                        withTimeoutOrNull(GROUP_SEND_TIMEOUT_MS) {
+                            client.sendText(
+                                peer = peer,
+                                text = msg.text,
+                                groupId = msg.groupId,
+                                groupName = msg.groupName,
+                                senderId = msg.senderId,
+                                senderName = msg.senderName,
+                                originId = msg.originId,
+                                members = msg.members,
+                                msgId = msg.msgId,
+                                replyTo = msg.replyTo,
+                                replyText = msg.replyText
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -415,5 +567,7 @@ class TransferEngine(private val core: Core) {
         private const val RETRY_DELAY_MS = 8000L
         private const val MAX_AUTO_RETRIES = 2
         private const val RETRY_BACKOFF_MS = 2500L
+        private const val TEXT_RETRY_DELAY_MS = 1500L
+        private const val GROUP_SEND_TIMEOUT_MS = 9000L
     }
 }

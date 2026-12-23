@@ -199,6 +199,10 @@ class Core(val context: Context) {
      */
     private val _unreadChatPeer = MutableStateFlow("")
     val unreadChatPeer: StateFlow<String> = _unreadChatPeer.asStateFlow()
+
+    /** Unread incoming messages per conversation key (peer id or "g:<groupId>"). */
+    private val _unreadChatCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val unreadChatCounts: StateFlow<Map<String, Int>> = _unreadChatCounts.asStateFlow()
     private var chatVisiblePeer: String = ""
 
     /** How each connected peer is reachable ("wifi", "qr", "code", "p2p", "hotspot"). */
@@ -721,12 +725,16 @@ class Core(val context: Context) {
 
     /** Joins the group carried by a scanned QR code; reuses it if already known. */
     fun joinGroupByInvite(invite: GroupInvite): Group {
-        val ownerIds = listOf(invite.ownerId).filter { it.isNotBlank() && it != deviceId }
+        // The QR carries everyone the group owner knows about, so the new
+        // member can message the whole group (and receive from all of them).
+        val ids = (invite.memberIds + listOf(invite.ownerId))
+            .filter { it.isNotBlank() && it != deviceId }
+            .distinct()
         val existing = _state.value.groups.firstOrNull { it.id == invite.id }
         if (existing != null) {
             val merged = existing.copy(
                 name = existing.name.ifBlank { invite.name },
-                memberIds = (existing.memberIds + ownerIds).distinct()
+                memberIds = (existing.memberIds + ids).distinct()
             )
             updateGroup(merged)
             return merged
@@ -734,7 +742,7 @@ class Core(val context: Context) {
         val group = Group(
             id = invite.id,
             name = invite.name.trim(),
-            memberIds = ownerIds.distinct(),
+            memberIds = ids,
             createdAt = System.currentTimeMillis()
         )
         mutateState { it.copy(groups = it.groups + group) }
@@ -1025,6 +1033,11 @@ class Core(val context: Context) {
         val map = activeSessions.value.toMutableMap()
         map[peerId] = (map[peerId] ?: 0) + 1
         activeSessions.value = map
+        // Any real connection from this phone counts as being linked, so the
+        // chat does not fall back to «آفلاین» between two messages.
+        if (peerId.isNotBlank()) {
+            _connectedPeers.value = _connectedPeers.value + (peerId to System.currentTimeMillis())
+        }
     }
 
     fun sessionClosed(peerId: String) {
@@ -1057,10 +1070,182 @@ class Core(val context: Context) {
         scope.launch { targets.forEach { engine.enqueueText(it, text) } }
     }
 
-    /** Sends a chat message to one device; it appears in the chat once sent. */
-    fun sendChat(peer: PeerDevice, text: String) {
-        if (text.isBlank()) return
-        engine.enqueueText(peer, text)
+    /**
+     * Sends a chat message to one device. The bubble appears right away as
+     * «در حال ارسال…» and switches to «ارسال شد / خوانده شد / ارسال نشد» as
+     * soon as the other phone confirms it (or all retries fail).
+     */
+    fun sendChat(
+        peer: PeerDevice,
+        text: String,
+        replyTo: String = "",
+        replyText: String = ""
+    ) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val id = addChat(
+            peer.id,
+            peer.name,
+            fromMe = true,
+            text = clean,
+            sending = true,
+            replyTo = replyTo,
+            replyText = replyText
+        )
+        engine.enqueueText(
+            peer = peer,
+            text = clean,
+            msgId = id,
+            senderId = deviceId,
+            senderName = deviceName,
+            originId = deviceId,
+            replyTo = replyTo,
+            replyText = replyText
+        )
+    }
+
+    /** Conversation key for a group chat. */
+    fun groupKey(groupId: String): String = "g:$groupId"
+
+    /**
+     * Sends a chat message to every member of a group. It is stored in the
+     * group conversation and also relayed by members that know each other,
+     * so every phone in the group can read and reply.
+     */
+    fun sendGroupChat(
+        group: Group,
+        text: String,
+        replyTo: String = "",
+        replyText: String = ""
+    ) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val key = groupKey(group.id)
+        val id = addChat(
+            peerId = key,
+            peerName = group.name,
+            fromMe = true,
+            text = clean,
+            sending = true,
+            groupId = group.id,
+            senderId = deviceId,
+            senderName = deviceName,
+            replyTo = replyTo,
+            replyText = replyText
+        )
+        val members = group.memberIds.filter { it != deviceId }
+        val targets = members.mapNotNull { resolvePeer(it) }.filter { it.id != deviceId }
+        if (targets.isEmpty()) {
+            updateChat(id, failed = true, sending = false)
+            return
+        }
+        engine.enqueueGroupText(group, targets, clean, id, replyTo = replyTo, replyText = replyText)
+    }
+
+    /** Sends files to every member of a group (each one keeps its own progress). */
+    fun sendGroupFiles(group: Group, files: List<OutgoingFile>) {
+        if (files.isEmpty()) return
+        val targets = group.memberIds
+            .filter { it != deviceId }
+            .mapNotNull { resolvePeer(it) }
+            .distinctBy { it.id }
+        if (targets.isEmpty()) return
+        scope.launch {
+            targets.forEach { peer -> engine.enqueue(peer, files, group) }
+        }
+    }
+
+    /**
+     * A group text arrived from [peer]. Stores it in the group conversation
+     * (creating the group if this phone joined via the message), then relays
+     * the original copy once to members that are known and reachable so a
+     * star-shaped group still reaches everyone.
+     */
+    fun onGroupText(peer: PeerDevice, msg: TextMsg) {
+        val gid = msg.groupId
+        if (gid.isBlank()) return
+        val existing = _state.value.groups.firstOrNull { it.id == gid }
+        val memberSet = LinkedHashSet<String>()
+        existing?.memberIds?.let { memberSet.addAll(it) }
+        memberSet.addAll(msg.members)
+        memberSet.add(peer.id)
+        memberSet.add(deviceId)
+        if (existing == null) {
+            val group = Group(
+                id = gid,
+                name = msg.groupName.ifBlank { "گروه" },
+                memberIds = memberSet.toList(),
+                createdAt = System.currentTimeMillis()
+            )
+            mutateState { it.copy(groups = it.groups + group) }
+        } else if (!memberSet.containsAll(existing.memberIds)) {
+            updateGroup(existing.copy(memberIds = memberSet.toList()))
+        }
+        val sender = msg.senderName.ifBlank { peer.name }
+        val added = addChat(
+            peerId = groupKey(gid),
+            peerName = msg.groupName.ifBlank { existing?.name ?: "گروه" },
+            fromMe = false,
+            text = msg.text.take(4000),
+            groupId = gid,
+            senderId = msg.senderId.ifBlank { peer.id },
+            senderName = sender,
+            remoteId = msg.msgId.ifBlank { msg.senderId + ":" + msg.sentAt },
+            replyTo = msg.replyTo,
+            replyText = msg.replyText
+        )
+        // Already seen (arrived twice over the mesh): never store or relay again.
+        if (added.isBlank()) return
+        // Relay only the original message (originId == the phone that sent it
+        // to us). A relayed copy has a different originId, which stops loops.
+        val origin = msg.originId.ifBlank { peer.id }
+        if (origin != peer.id) return
+        val group = _state.value.groups.firstOrNull { it.id == gid } ?: return
+        val targets = group.memberIds
+            .filter { it != deviceId && it != peer.id }
+            .mapNotNull { id -> peers.value[id] }
+            .filter { it.id != deviceId && it.id != peer.id }
+        if (targets.isNotEmpty()) {
+            engine.relayGroupText(msg.copy(originId = origin), targets)
+        }
+    }
+
+    /** Re-sends a failed message from the chat screen. */
+    fun resendChat(message: ChatMessage) {
+        if (!message.failed || !message.fromMe) return
+        updateChat(message.id, failed = false, sending = true)
+        if (message.groupId.isNotBlank()) {
+            val group = _state.value.groups.firstOrNull { it.id == message.groupId } ?: return
+            val targets = group.memberIds.filter { it != deviceId }.mapNotNull { resolvePeer(it) }
+            if (targets.isEmpty()) {
+                updateChat(message.id, failed = true, sending = false)
+            } else {
+                engine.enqueueGroupText(
+                    group, targets, message.text, message.id,
+                    replyTo = message.replyTo, replyText = message.replyText
+                )
+            }
+        } else {
+            val target = resolvePeer(message.peerId)
+            if (target != null) {
+                engine.enqueueText(
+                    target, message.text, msgId = message.id,
+                    senderId = deviceId, senderName = deviceName, originId = deviceId,
+                    replyTo = message.replyTo, replyText = message.replyText
+                )
+            } else updateChat(message.id, failed = true, sending = false)
+        }
+    }
+
+    /** Re-sends a failed direct message to the currently selected device. */
+    fun resendChatTo(message: ChatMessage, peer: PeerDevice) {
+        if (!message.failed || !message.fromMe) return
+        updateChat(message.id, failed = false, sending = true)
+        engine.enqueueText(
+            peer, message.text, msgId = message.id,
+            senderId = deviceId, senderName = deviceName, originId = deviceId,
+            replyTo = message.replyTo, replyText = message.replyText
+        )
     }
 
     fun sendFileRequest(peer: PeerDevice, text: String) {
@@ -1449,7 +1634,8 @@ class Core(val context: Context) {
         publicKey: String,
         ip: String,
         port: Int,
-        versionCode: Int = 0
+        versionCode: Int = 0,
+        pairToken: String? = null
     ) {
         if (id.isBlank() || ip.isBlank() || port !in 1024..65535) return
         trustPeer(id, name, publicKey)
@@ -1470,9 +1656,12 @@ class Core(val context: Context) {
                 .filter { it.isNotBlank() && it != "0.0.0.0" && it != ip }
                 .distinct()
                 .take(8),
-            pairToken = current?.pairToken.orEmpty()
+            // A fresh token from the handshake wins; otherwise keep the one
+            // we already had so silent call-backs keep working.
+            pairToken = pairToken?.takeIf { it.isNotBlank() } ?: current?.pairToken.orEmpty()
         )
         peers.value = peers.value + (id to updated)
+        _connectedPeers.value = _connectedPeers.value + (id to System.currentTimeMillis())
         runCatching { discovery.inject(updated) }
         // Keep the known-device list's version in sync so the chat/updates
         // screens can tell when the other phone runs an older build.
@@ -2037,7 +2226,15 @@ class Core(val context: Context) {
     fun resolvePeer(id: String): PeerDevice? {
         peers.value[id]?.let { return it }
         val known = _state.value.knownPeers.firstOrNull { it.id == id } ?: return null
-        return known.copy(ip = "", port = 0, lastSeen = 0L)
+        // The device is not broadcasting right now, but its last address and
+        // port may still answer (e.g. right after the chat was opened). Put it
+        // back in the live list so sending can try; if it does not answer the
+        // message is retried and finally marked «ارسال نشد».
+        val restored = known.copy(trusted = true, lastSeen = System.currentTimeMillis())
+        if (restored.ip.isNotBlank() && restored.port in 1024..65535) {
+            peers.value = peers.value + (id to restored)
+        }
+        return restored
     }
 
     fun knownPeersInGroup(group: Group): List<PeerDevice> {
@@ -2071,21 +2268,39 @@ class Core(val context: Context) {
     /** Tells Core which chat conversation is on screen, so the tab dot clears there. */
     fun setChatVisible(peerId: String) {
         chatVisiblePeer = peerId
-        if (peerId.isNotBlank() && _unreadChatPeer.value == peerId) {
-            _unreadChatPeer.value = ""
+        if (peerId.isNotBlank()) {
+            if (_unreadChatCounts.value.containsKey(peerId)) {
+                _unreadChatCounts.value = _unreadChatCounts.value - peerId
+            }
+            if (_unreadChatPeer.value == peerId) {
+                _unreadChatPeer.value = _unreadChatCounts.value.keys.lastOrNull().orEmpty()
+            }
         }
     }
 
+    /**
+     * Stores one chat message and returns its local id. Incoming relayed
+     * copies with the same [remoteId] are dropped so an already seen group
+     * message never appears twice.
+     */
     fun addChat(
         peerId: String,
         peerName: String,
         fromMe: Boolean,
         text: String,
         failed: Boolean = false,
-        read: Boolean = false
-    ) {
+        read: Boolean = false,
+        sending: Boolean = false,
+        groupId: String = "",
+        senderId: String = "",
+        senderName: String = "",
+        remoteId: String = "",
+        replyTo: String = "",
+        replyText: String = ""
+    ): String {
         val clean = text.trim()
-        if (clean.isEmpty() || peerId.isBlank()) return
+        if (clean.isEmpty() || peerId.isBlank()) return ""
+        if (remoteId.isNotBlank() && _chat.value.any { it.remoteId == remoteId }) return ""
         val message = ChatMessage(
             id = UUID.randomUUID().toString().take(10),
             peerId = peerId,
@@ -2094,21 +2309,60 @@ class Core(val context: Context) {
             text = clean,
             at = System.currentTimeMillis(),
             failed = failed,
-            read = read
+            read = read,
+            sending = sending,
+            groupId = groupId,
+            senderId = senderId,
+            senderName = senderName,
+            remoteId = remoteId,
+            replyTo = replyTo,
+            replyText = replyText
         )
         _chat.value = (_chat.value + message).takeLast(500)
         // Incoming chat no longer interrupts with a popup; the «چت» tab gets
-        // a small dot instead, unless this exact conversation is open.
+        // a small badge instead, unless this exact conversation is open.
         if (!fromMe && chatVisiblePeer != peerId) {
             _unreadChatPeer.value = peerId
+            _unreadChatCounts.value = _unreadChatCounts.value + (peerId to ((_unreadChatCounts.value[peerId] ?: 0) + 1))
         }
+        schedulePersist()
+        return message.id
+    }
+
+    /** Updates the delivery state of a message we sent. */
+    fun updateChat(
+        id: String,
+        failed: Boolean? = null,
+        read: Boolean? = null,
+        sending: Boolean? = null
+    ) {
+        if (id.isBlank()) return
+        val list = _chat.value
+        val idx = list.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        val current = list[idx]
+        val next = current.copy(
+            failed = failed ?: current.failed,
+            read = read ?: current.read,
+            sending = sending ?: current.sending
+        )
+        if (next == current) return
+        _chat.value = list.toMutableList().also { it[idx] = next }
         schedulePersist()
     }
 
     /** Tells [peer] that this conversation is on screen (read receipt). */
-    fun notifyChatRead(peer: PeerDevice?) {
+    fun notifyChatRead(peer: PeerDevice?, groupId: String = "") {
         if (peer == null) return
-        engine.sendReadNotice(peer)
+        engine.sendReadNotice(peer, groupId)
+    }
+
+    /** Tells every reachable member of [group] that we saw the group chat. */
+    fun notifyGroupChatRead(group: Group) {
+        group.memberIds
+            .filter { it != deviceId }
+            .mapNotNull { resolvePeer(it) }
+            .forEach { peer -> engine.sendReadNotice(peer, group.id) }
     }
 
     /** Marks all our outgoing messages to [peerId] as read (read receipt). */
@@ -2122,6 +2376,9 @@ class Core(val context: Context) {
         schedulePersist()
     }
 
+    /** Unread count of one conversation (0 when there is nothing new). */
+    fun unreadCount(peerId: String): Int = _unreadChatCounts.value[peerId] ?: 0
+
     /** Deletes one message from the local conversation. */
     fun deleteChat(messageId: String) {
         _chat.value = _chat.value.filterNot { it.id == messageId }
@@ -2131,11 +2388,16 @@ class Core(val context: Context) {
     fun clearChat(peerId: String) {
         _chat.value = _chat.value.filterNot { it.peerId == peerId }
         if (_unreadChatPeer.value == peerId) _unreadChatPeer.value = ""
+        if (_unreadChatCounts.value.containsKey(peerId)) {
+            _unreadChatCounts.value = _unreadChatCounts.value - peerId
+        }
         schedulePersist()
     }
 
     fun clearAllChat() {
         _chat.value = emptyList()
+        _unreadChatCounts.value = emptyMap()
+        _unreadChatPeer.value = ""
         schedulePersist()
     }
 

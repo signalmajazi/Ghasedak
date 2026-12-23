@@ -22,7 +22,7 @@ object Msg {
 }
 
 @Serializable
-data class ReadMsg(val at: Long = 0L)
+data class ReadMsg(val at: Long = 0L, val groupId: String = "")
 
 @Serializable
 data class RequestMsg(val text: String = "", val at: Long = 0L)
@@ -54,7 +54,13 @@ data class Hello(
     /** True when this is the "I scanned your code" handshake. */
     val pair: Boolean = false,
     /** How the link was made: "qr", "code", "p2p", "hotspot" or "wifi". */
-    val via: String = ""
+    val via: String = "",
+    /**
+     * This device's own short-lived pairing token. The other side stores it
+     * after accepting us, so it can call back silently (chat, files) instead
+     * of showing a pairing prompt every time. Only trusted after acceptance.
+     */
+    val replyToken: String = ""
 )
 
 @Serializable
@@ -66,7 +72,12 @@ data class HelloAck(
     val reason: String? = null,
     val versionCode: Int = 0,
     /** Port the answering device listens on. */
-    val port: Int = 0
+    val port: Int = 0,
+    /**
+     * The answering device's current pairing token, handed over only after it
+     * accepted the caller (valid token, trusted key or a tap on "allow").
+     */
+    val token: String = ""
 )
 
 @Serializable
@@ -125,7 +136,26 @@ data class FileEnd(val fileId: String, val sha256: String? = null)
 data class FileAck(val fileId: String, val ok: Boolean, val message: String? = null)
 
 @Serializable
-data class TextMsg(val text: String, val sentAt: Long = 0L)
+data class TextMsg(
+    val text: String,
+    val sentAt: Long = 0L,
+    /** Non-blank when this message belongs to a group conversation. */
+    val groupId: String = "",
+    val groupName: String = "",
+    /** Id of the original sender (same as the sending device for direct chats). */
+    val senderId: String = "",
+    val senderName: String = "",
+    /** Id of the device that first sent it, used to stop forwarding loops. */
+    val originId: String = "",
+    /** Group member ids the sender knows about, so every member can reply to all. */
+    val members: List<String> = emptyList(),
+    /** Unique message id shared by every copy (receiver de-duplicates with it). */
+    val msgId: String = "",
+    /** Id of the message this one answers (quote/reply). */
+    val replyTo: String = "",
+    /** Short preview of the quoted message shown above the reply. */
+    val replyText: String = ""
+)
 
 @Serializable
 data class Bye(val reason: String = "")

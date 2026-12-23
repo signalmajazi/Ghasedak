@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Chat
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Groups
@@ -62,7 +63,11 @@ import ir.ghasedak.app.ui.components.SectionHeader
 import ir.ghasedak.app.ui.theme.LocalG
 
 @Composable
-fun GroupsScreen(core: Core, onSendToGroup: (Group) -> Unit) {
+fun GroupsScreen(
+    core: Core,
+    onSendToGroup: (Group) -> Unit,
+    onChatGroup: (Group) -> Unit = {}
+) {
     val c = LocalG.current
     val state by core.state.collectAsStateWithLifecycle()
     val peers by core.peers.collectAsStateWithLifecycle()
@@ -77,7 +82,8 @@ fun GroupsScreen(core: Core, onSendToGroup: (Group) -> Unit) {
             group = openGroup,
             peers = peers.values.toList(),
             onBack = { openGroupId = null },
-            onSend = { onSendToGroup(openGroup) }
+            onSend = { onSendToGroup(openGroup) },
+            onChat = { onChatGroup(openGroup) }
         )
         return
     }
@@ -178,7 +184,8 @@ private fun GroupDetail(
     group: Group,
     peers: List<PeerDevice>,
     onBack: () -> Unit,
-    onSend: () -> Unit
+    onSend: () -> Unit,
+    onChat: () -> Unit = {}
 ) {
     val c = LocalG.current
     var addDialog by remember { mutableStateOf(false) }
@@ -212,6 +219,35 @@ private fun GroupDetail(
             Modifier.weight(1f).padding(horizontal = 18.dp),
             contentPadding = PaddingValues(bottom = 24.dp)
         ) {
+            item {
+                // Every member can write to the whole group; replies arrive
+                // from all phones that joined (not just the owner).
+                GCard(padding = 12.dp, onClick = onChat) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier.size(38.dp).clip(RoundedCornerShape(12.dp)).background(c.primarySoft),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Rounded.Chat, null, tint = c.primary, modifier = Modifier.size(19.dp))
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "گفت‌وگوی گروهی",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = c.text
+                            )
+                            Text(
+                                "هر عضو می‌تواند پیام بفرستد و بقیه می‌بینند",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.muted
+                            )
+                        }
+                        Icon(Icons.Rounded.Send, null, tint = c.primary, modifier = Modifier.size(18.dp))
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+            }
             item {
                 SectionHeader(
                     title = "اعضا",

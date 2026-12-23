@@ -90,7 +90,8 @@ class TransferClient(private val core: Core) {
                 token = peer.pairToken.ifBlank { core.token.value },
                 publicKey = core.publicKeyB64,
                 versionCode = BuildConfig.VERSION_CODE,
-                port = core.port
+                port = core.port,
+                replyToken = core.token.value
             )
             wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
             // The other person may need to tap "allow" before answering.
@@ -117,7 +118,8 @@ class TransferClient(private val core: Core) {
                 publicKey = ack.publicKey,
                 ip = s.inetAddress?.hostAddress ?: peer.ip,
                 port = ack.port.takeIf { it in 1024..65535 } ?: peer.port,
-                versionCode = ack.versionCode
+                versionCode = ack.versionCode,
+                pairToken = ack.token
             )
 
             val peerPublic = Crypto.decodePublic(ack.publicKey)
@@ -336,7 +338,8 @@ class TransferClient(private val core: Core) {
                 versionCode = BuildConfig.VERSION_CODE,
                 port = myPort,
                 pair = true,
-                via = "p2p"
+                via = "p2p",
+                replyToken = core.token.value
             )
             wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
             s.soTimeout = PAIRING_TIMEOUT_MS
@@ -371,7 +374,8 @@ class TransferClient(private val core: Core) {
                 publicKey = ack.publicKey,
                 ip = ownerIp,
                 port = serverPort,
-                versionCode = ack.versionCode
+                versionCode = ack.versionCode,
+                pairToken = ack.token
             )
             return PeerDevice(
                 id = ack.id,
@@ -382,7 +386,7 @@ class TransferClient(private val core: Core) {
                 lastSeen = System.currentTimeMillis(),
                 trusted = true,
                 fingerprint = Crypto.fingerprint(ack.publicKey),
-                pairToken = token
+                pairToken = ack.token.ifBlank { token }
             )
         } catch (_: Exception) {
             return null
@@ -415,7 +419,8 @@ class TransferClient(private val core: Core) {
                 versionCode = BuildConfig.VERSION_CODE,
                 port = core.port,
                 pair = true,
-                via = via
+                via = via,
+                replyToken = core.token.value
             )
             wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
             s.soTimeout = PAIRING_TIMEOUT_MS
@@ -444,7 +449,8 @@ class TransferClient(private val core: Core) {
                 publicKey = ack.publicKey,
                 ip = ip,
                 port = serverPort,
-                versionCode = ack.versionCode
+                versionCode = ack.versionCode,
+                pairToken = ack.token
             )
             return PeerDevice(
                 id = ack.id,
@@ -455,7 +461,7 @@ class TransferClient(private val core: Core) {
                 lastSeen = System.currentTimeMillis(),
                 trusted = true,
                 fingerprint = Crypto.fingerprint(ack.publicKey),
-                pairToken = token.ifBlank { peer.pairToken },
+                pairToken = ack.token.ifBlank { token.ifBlank { peer.pairToken } },
                 altIps = (peer.altIps + listOfNotNull(peer.ip))
                     .filter { it.isNotBlank() && it != "0.0.0.0" && it != ip }
                     .distinct()
@@ -495,7 +501,8 @@ class TransferClient(private val core: Core) {
                 probe = true,
                 port = core.port,
                 pair = true,
-                via = "code"
+                via = "code",
+                replyToken = core.token.value
             )
             wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
             val ackRaw = wire.readRaw() ?: return null
@@ -512,7 +519,8 @@ class TransferClient(private val core: Core) {
                 publicKey = ack.publicKey,
                 ip = ip,
                 port = serverPort,
-                versionCode = ack.versionCode
+                versionCode = ack.versionCode,
+                pairToken = ack.token
             )
             return PeerDevice(
                 id = ack.id,
@@ -523,7 +531,7 @@ class TransferClient(private val core: Core) {
                 lastSeen = System.currentTimeMillis(),
                 trusted = true,
                 fingerprint = Crypto.fingerprint(ack.publicKey),
-                pairToken = token
+                pairToken = ack.token.ifBlank { token }
             )
         } catch (_: Exception) {
             return null
@@ -548,7 +556,8 @@ class TransferClient(private val core: Core) {
                 token = peer.pairToken.ifBlank { core.token.value },
                 publicKey = core.publicKeyB64,
                 versionCode = BuildConfig.VERSION_CODE,
-                port = core.port
+                port = core.port,
+                replyToken = core.token.value
             )
             wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
             s.soTimeout = PAIRING_TIMEOUT_MS
@@ -562,7 +571,8 @@ class TransferClient(private val core: Core) {
                 publicKey = ack.publicKey,
                 ip = s.inetAddress?.hostAddress ?: peer.ip,
                 port = ack.port.takeIf { it in 1024..65535 } ?: peer.port,
-                versionCode = ack.versionCode
+                versionCode = ack.versionCode,
+                pairToken = ack.token
             )
             val salt = Crypto.sha256(listOf(core.deviceId, ack.id).sorted().joinToString("|"))
                 .toByteArray(Charsets.UTF_8)
@@ -577,13 +587,40 @@ class TransferClient(private val core: Core) {
         }
     }
 
-    fun sendText(peer: PeerDevice, text: String): TextSendResult {
+    fun sendText(
+        peer: PeerDevice,
+        text: String,
+        groupId: String = "",
+        groupName: String = "",
+        senderId: String = "",
+        senderName: String = "",
+        originId: String = "",
+        members: List<String> = emptyList(),
+        msgId: String = "",
+        replyTo: String = "",
+        replyText: String = ""
+    ): TextSendResult {
         val opened = connectBoxed(peer) ?: return TextSendResult.FAILED
         val (s, wire) = opened
         return try {
             wire.send(
                 Msg.TEXT,
-                json.encodeToString(TextMsg.serializer(), TextMsg(text, System.currentTimeMillis()))
+                json.encodeToString(
+                    TextMsg.serializer(),
+                    TextMsg(
+                        text = text,
+                        sentAt = System.currentTimeMillis(),
+                        groupId = groupId,
+                        groupName = groupName,
+                        senderId = senderId.ifBlank { core.deviceId },
+                        senderName = senderName.ifBlank { core.deviceName },
+                        originId = originId,
+                        members = members,
+                        msgId = msgId,
+                        replyTo = replyTo,
+                        replyText = replyText
+                    )
+                )
             )
             // Only the receiver's positive acknowledgement counts as sent.
             val reply = runCatching { wire.receive() }.getOrNull() ?: return TextSendResult.FAILED
@@ -601,13 +638,16 @@ class TransferClient(private val core: Core) {
     }
 
     /** Tells [peer] that we opened the conversation and saw its messages. */
-    fun sendRead(peer: PeerDevice): Boolean {
+    fun sendRead(peer: PeerDevice, groupId: String = ""): Boolean {
         val opened = connectBoxed(peer) ?: return false
         val (s, wire) = opened
         return try {
             wire.send(
                 Msg.READ,
-                json.encodeToString(ReadMsg.serializer(), ReadMsg(System.currentTimeMillis()))
+                json.encodeToString(
+                    ReadMsg.serializer(),
+                    ReadMsg(System.currentTimeMillis(), groupId)
+                )
             )
             true
         } catch (_: Exception) {

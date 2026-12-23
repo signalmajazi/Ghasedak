@@ -142,7 +142,20 @@ data class ChatMessage(
     /** Outgoing text that could not be delivered (shown as "ارسال نشد"). */
     val failed: Boolean = false,
     /** The other side confirmed it saw this outgoing message. */
-    val read: Boolean = false
+    val read: Boolean = false,
+    /** Outgoing text that is still on its way (shown as "در حال ارسال…"). */
+    val sending: Boolean = false,
+    /** Group chat: the group this message belongs to. Empty for direct chats. */
+    val groupId: String = "",
+    /** Group chat: who wrote it (for incoming bubbles). */
+    val senderId: String = "",
+    val senderName: String = "",
+    /** Receiver-side id of the same message, used to drop relayed duplicates. */
+    val remoteId: String = "",
+    /** Id of the message this one answers (quote/reply). */
+    val replyTo: String = "",
+    /** Short preview of the quoted message shown above the reply. */
+    val replyText: String = ""
 )
 
 @Serializable
