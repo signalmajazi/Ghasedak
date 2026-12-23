@@ -18,7 +18,6 @@ import ir.ghasedak.app.core.ReadMsg
 import ir.ghasedak.app.core.RequestMsg
 import ir.ghasedak.app.core.TextMsg
 
-enum class TextSendResult { FAILED, SENT, READ }
 import ir.ghasedak.app.core.UpdateMeta
 import ir.ghasedak.app.core.Wire
 import ir.ghasedak.app.data.Core
@@ -33,6 +32,9 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import kotlin.math.max
+
+/** Outcome of sending one chat text: never swallowed, always reported. */
+enum class TextSendResult { FAILED, SENT, READ }
 
 sealed class SendResult {
     object Success : SendResult()

@@ -44,6 +44,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,6 +89,7 @@ import ir.ghasedak.app.ui.theme.appBackgroundBrush
 import ir.ghasedak.app.util.ApkCheck
 import ir.ghasedak.app.util.ApkInstaller
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -164,6 +166,7 @@ private fun AppRoot(core: Core) {
     val baseRoute = route.substringBefore("?")
     val showBar = true
     val snackbar = remember { SnackbarHostState() }
+    val uiScope = rememberCoroutineScope()
 
     val requests by core.requests.collectAsStateWithLifecycle()
     val install by core.pendingInstall.collectAsStateWithLifecycle()
@@ -207,7 +210,7 @@ private fun AppRoot(core: Core) {
             if (event == Lifecycle.Event.ON_RESUME) {
                 val message = ApkInstaller.checkPostInstall(core.context)
                 if (message != null) {
-                    snackbar.showSnackbar(message, duration = SnackbarDuration.Long)
+                    uiScope.launch { snackbar.showSnackbar(message, duration = SnackbarDuration.Long) }
                 }
             }
         }
@@ -508,7 +511,9 @@ private fun AppRoot(core: Core) {
                             )
                             val started = ApkInstaller.install(core.context, file)
                             if (!started) {
-                                snackbar.showSnackbar("باز کردن نصب‌کننده ممکن نشد؛ دوباره تلاش کن.")
+                                uiScope.launch {
+                                    snackbar.showSnackbar("باز کردن نصب‌کننده ممکن نشد؛ دوباره تلاش کن.")
+                                }
                             }
                         } else {
                             ApkInstaller.requestPermission(core.context)

@@ -14,6 +14,7 @@ import ir.ghasedak.app.data.TransferItem
 import ir.ghasedak.app.data.TransferStatus
 import ir.ghasedak.app.net.SendResult
 import ir.ghasedak.app.net.TransferClient
+import ir.ghasedak.app.net.TextSendResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
