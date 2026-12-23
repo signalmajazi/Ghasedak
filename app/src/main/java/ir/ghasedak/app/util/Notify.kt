@@ -19,10 +19,21 @@ object Notify {
 
     private const val CHANNEL_FILES = "ghasedak_files"
     private const val CHANNEL_REQUESTS = "ghasedak_requests"
+    private const val CHANNEL_PROGRESS = "ghasedak_progress"
+    private val lastProgressAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     private fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        if (manager.getNotificationChannel(CHANNEL_PROGRESS) == null) {
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_PROGRESS,
+                    "پیشرفت انتقال",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply { description = "نمایش درصد ارسال و دریافت فایل‌ها" }
+            )
+        }
         if (manager.getNotificationChannel(CHANNEL_FILES) == null) {
             manager.createNotificationChannel(
                 NotificationChannel(
@@ -120,6 +131,46 @@ object Notify {
         runCatching { NotificationManagerCompat.from(context).cancel(pairingId(id)) }
     }
 
+    /** Live progress bar in the notification shade for an active transfer. */
+    fun transferProgress(
+        context: Context,
+        id: String,
+        name: String,
+        done: Long,
+        total: Long,
+        incoming: Boolean,
+        speedText: String
+    ) {
+        runCatching {
+            ensureChannels(context)
+            val now = System.currentTimeMillis()
+            val last = lastProgressAt[id] ?: 0L
+            val finished = total > 0 && done >= total
+            if (!finished && now - last < 450) return
+            lastProgressAt[id] = now
+            val pct = if (total <= 0) 0 else ((done * 100) / total).toInt().coerceIn(0, 100)
+            val verb = if (incoming) "در حال دریافت" else "در حال ارسال"
+            val notification = NotificationCompat.Builder(context, CHANNEL_PROGRESS)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle("$verb: $name")
+                .setContentText("$pct٪" + if (speedText.isNotBlank()) " · $speedText" else "")
+                .setProgress(100, pct, total <= 0)
+                .setOnlyAlertOnce(true)
+                .setOngoing(!finished)
+                .setSilent(true)
+                .setContentIntent(openApp(context))
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .build()
+            NotificationManagerCompat.from(context).notify(progressId(id), notification)
+        }
+    }
+
+    fun cancelProgress(context: Context, id: String) {
+        lastProgressAt.remove(id)
+        runCatching { NotificationManagerCompat.from(context).cancel(progressId(id)) }
+    }
+
     private fun requestId(id: String): Int = 0x5200 + (id.hashCode() and 0xFFF)
     private fun pairingId(id: String): Int = 0x5300 + (id.hashCode() and 0xFFF)
+    private fun progressId(id: String): Int = 0x5400 + (id.hashCode() and 0xFFF)
 }

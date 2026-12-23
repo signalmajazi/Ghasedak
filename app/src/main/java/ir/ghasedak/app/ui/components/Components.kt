@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -29,10 +30,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -42,6 +47,8 @@ import androidx.compose.ui.unit.dp
 import ir.ghasedak.app.ui.theme.CardRadius
 import ir.ghasedak.app.ui.theme.LocalG
 import ir.ghasedak.app.ui.theme.SmallRadius
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 fun GCard(
@@ -146,6 +153,83 @@ fun EmptyState(
             textAlign = TextAlign.Center
         )
     }
+}
+
+@Composable
+fun MediaThumb(uri: String?, mime: String, name: String, size: Dp = 44.dp) {
+    val c = LocalG.current
+    val context = LocalContext.current
+    val isMedia = uri != null && (mime.startsWith("image/") || mime.startsWith("video/"))
+    val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+        initialValue = null,
+        key1 = uri
+    ) {
+        value = if (!isMedia || uri == null) null
+        else withContext(Dispatchers.IO) { decodeThumb(context, android.net.Uri.parse(uri)) }
+    }
+    val shape = RoundedCornerShape(SmallRadius)
+    Box(
+        Modifier
+            .size(size)
+            .clip(shape)
+            .background(c.surfaceAlt),
+        contentAlignment = Alignment.Center
+    ) {
+        val bmp = bitmap
+        if (bmp != null) {
+            androidx.compose.foundation.Image(
+                bitmap = bmp,
+                contentDescription = name,
+                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            if (mime.startsWith("video/")) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.25f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Rounded.Movie,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(size * 0.4f)
+                    )
+                }
+            }
+        } else {
+            FileBadge(mime, name, size)
+        }
+    }
+}
+
+private const val THUMB_PX = 192
+
+/** Loads a small thumbnail for an image/video content URI, never throwing. */
+private fun decodeThumb(context: android.content.Context, uri: android.net.Uri): androidx.compose.ui.graphics.ImageBitmap? {
+    return runCatching {
+        val bmp: android.graphics.Bitmap? = if (android.os.Build.VERSION.SDK_INT >= 29) {
+            runCatching {
+                context.contentResolver.loadThumbnail(uri, android.util.Size(THUMB_PX, THUMB_PX), null)
+            }.getOrNull()
+        } else null
+        val resolved = bmp ?: runCatching {
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use {
+                android.graphics.BitmapFactory.decodeStream(it, null, bounds)
+            }
+            val opts = android.graphics.BitmapFactory.Options()
+            var sample = 1
+            val longest = maxOf(bounds.outWidth, bounds.outHeight)
+            while (longest / sample > THUMB_PX * 2) sample *= 2
+            opts.inSampleSize = sample
+            context.contentResolver.openInputStream(uri)?.use {
+                android.graphics.BitmapFactory.decodeStream(it, null, opts)
+            }
+        }.getOrNull()
+        resolved?.asImageBitmap()
+    }.getOrNull()
 }
 
 @Composable

@@ -4,7 +4,9 @@ import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,16 +31,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -141,6 +146,18 @@ fun ChatScreen(
     }
 
     var text by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<ChatMessage?>(null) }
+    val fileRequests by core.fileRequests.collectAsStateWithLifecycle()
+    var requestDialog by remember { mutableStateOf(false) }
+    var requestText by remember { mutableStateOf("") }
+    var pendingRequestId by remember { mutableStateOf<String?>(null) }
+
+    // Opening a conversation (or a new message arriving while it is open)
+    // sends a read receipt so the other side sees «خوانده شد».
+    val lastIncomingId = chat.lastOrNull { it.peerId == selectedId && !it.fromMe }?.id
+    LaunchedEffect(selectedId, lastIncomingId, connected) {
+        if (connected && selectedId.isNotBlank()) core.notifyChatRead(selected)
+    }
 
     val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         val target = selected ?: return@rememberLauncherForActivityResult
@@ -152,7 +169,11 @@ fun ChatScreen(
             }
         }
         val files = uris.mapNotNull { core.describe(it) }
-        if (files.isNotEmpty()) core.sendOutgoing(files, listOf(target))
+        if (files.isNotEmpty()) {
+            core.sendOutgoing(files, listOf(target))
+            pendingRequestId?.let { core.dismissFileRequest(it) }
+            pendingRequestId = null
+        }
     }
     val pickImages = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         val target = selected ?: return@rememberLauncherForActivityResult
@@ -320,13 +341,64 @@ fun ChatScreen(
                             contentAlignment = if (mine) Alignment.CenterEnd else Alignment.CenterStart
                         ) {
                             if (entry.message != null) {
-                                TextBubble(entry.message, entry.message.fromMe)
+                                TextBubble(
+                                    message = entry.message,
+                                    mine = entry.message.fromMe,
+                                    onLongClick = {
+                                        if (entry.message.fromMe) deleteTarget = entry.message
+                                    }
+                                )
                             } else if (entry.file != null) {
                                 FileBubble(entry.file, entry.file.direction == Direction.OUT)
                             }
                         }
                     }
                 }
+            }
+
+            // File requests from this peer: accept with one tap.
+            val pending = fileRequests.filter { it.peerId == selectedId }
+            if (pending.isNotEmpty()) {
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    pending.take(2).forEach { req ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(c.primarySoft)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Rounded.Download, null, tint = c.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "درخواست فایل: ${req.text}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = c.text,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 2
+                            )
+                            Text(
+                                "انتخاب فایل",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = c.primary,
+                                modifier = Modifier
+                                    .clickable {
+                                        pendingRequestId = req.id
+                                        pickFiles.launch(arrayOf("*/*"))
+                                    }
+                                    .padding(6.dp)
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
             }
 
             // Composer
@@ -342,6 +414,12 @@ fun ChatScreen(
                 }
                 IconButton(onClick = { pickFiles.launch(arrayOf("*/*")) }) {
                     Icon(Icons.Rounded.Folder, "ارسال فایل", tint = c.primary, modifier = Modifier.size(22.dp))
+                }
+                IconButton(onClick = {
+                    requestText = ""
+                    requestDialog = true
+                }) {
+                    Icon(Icons.Rounded.Download, "درخواست فایل", tint = c.muted, modifier = Modifier.size(22.dp))
                 }
                 OutlinedTextField(
                     value = text,
@@ -375,6 +453,72 @@ fun ChatScreen(
             }
         }
     }
+
+    if (requestDialog) {
+        val target = selected
+        AlertDialog(
+            onDismissRequest = { requestDialog = false },
+            title = { Text("درخواست فایل") },
+            text = {
+                Column {
+                    Text(
+                        "چه فایلی می‌خواهی «${target?.name ?: "دستگاه مقابل"}» برایت بفرستد؟",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = requestText,
+                        onValueChange = { requestText = it },
+                        singleLine = true,
+                        placeholder = { Text("مثلاً عکس‌های سفر یا فایل PDF") },
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (target != null && requestText.isNotBlank()) {
+                        core.sendFileRequest(target, requestText)
+                    }
+                    requestDialog = false
+                }) { Text("ارسال درخواست") }
+            },
+            dismissButton = {
+                TextButton(onClick = { requestDialog = false }) { Text("لغو") }
+            }
+        )
+    }
+
+    val pendingDelete = deleteTarget
+    if (pendingDelete != null) {
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("حذف پیام") },
+            text = { Text("این پیام از گفت‌وگوی این گوشی حذف شود؟") },
+            confirmButton = {
+                Text(
+                    "حذف",
+                    color = LocalG.current.error,
+                    modifier = Modifier
+                        .clickable {
+                            core.deleteChat(pendingDelete.id)
+                            deleteTarget = null
+                        }
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                )
+            },
+            dismissButton = {
+                Text(
+                    "انصراف",
+                    color = LocalG.current.muted,
+                    modifier = Modifier
+                        .clickable { deleteTarget = null }
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                )
+            }
+        )
+    }
 }
 
 /** Human label for the link method stored in Core. */
@@ -387,14 +531,16 @@ fun linkMethodLabel(method: String): String = when (method) {
     else -> if (method.isBlank()) "وای‌فای" else method
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun TextBubble(message: ChatMessage, mine: Boolean) {
+private fun TextBubble(message: ChatMessage, mine: Boolean, onLongClick: () -> Unit = {}) {
     val c = LocalG.current
     Column(
         Modifier
             .widthIn(max = 280.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(if (mine) c.primarySoft else c.surface)
+            .combinedClickable(onClick = {}, onLongClick = onLongClick)
             .padding(horizontal = 12.dp, vertical = 8.dp)
     ) {
         Text(
@@ -403,12 +549,22 @@ private fun TextBubble(message: ChatMessage, mine: Boolean) {
             color = c.text
         )
         Spacer(Modifier.height(2.dp))
+        val status = when {
+            !mine -> ""
+            message.failed -> "ارسال نشد · "
+            message.read -> "خوانده شد · "
+            else -> "ارسال شد · "
+        }
         Text(
             (if (mine) "شما · " else "") +
-                (if (message.failed) "ارسال نشد · " else "") +
+                status +
                 clock(message.at),
             style = MaterialTheme.typography.labelSmall,
-            color = if (message.failed) c.error else c.muted
+            color = when {
+                message.failed -> c.error
+                mine && message.read -> c.primary
+                else -> c.muted
+            }
         )
     }
 }

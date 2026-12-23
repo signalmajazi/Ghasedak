@@ -61,6 +61,15 @@ data class PeerDevice(
         (listOf(ip) + altIps).filter { it.isNotBlank() && it != "0.0.0.0" }.distinct()
 }
 
+/** A device asked us for a file (shown in its chat with a pick button). */
+data class FileRequest(
+    val id: String,
+    val peerId: String,
+    val peerName: String,
+    val text: String,
+    val at: Long = System.currentTimeMillis()
+)
+
 @Serializable
 data class Group(
     val id: String,
@@ -108,11 +117,18 @@ data class AppSettings(
     val privateMode: Boolean = false,
     val autoAcceptTrusted: Boolean = true,
     val themeMode: Int = 0, // 0 system, 1 light, 2 dark
+    val fontScale: Float = 1f,
     val saveFolderUri: String? = null,
     val autoClearDays: Int = 0,
     val port: Int = 8787,
     val receiveNotifications: Boolean = true,
-    val saveToMediaStore: Boolean = true
+    val saveToMediaStore: Boolean = true,
+    /** Create the Wi-Fi Direct group as soon as the app opens (SHAREit style). */
+    val autoDirectLink: Boolean = true,
+    /** User-chosen nicknames for known devices (peer id -> name). */
+    val nicknames: Map<String, String> = emptyMap(),
+    /** Last device we were linked with, used to reconnect automatically. */
+    val lastPeerId: String = ""
 )
 
 @Serializable
@@ -124,7 +140,9 @@ data class ChatMessage(
     val text: String = "",
     val at: Long = 0L,
     /** Outgoing text that could not be delivered (shown as "ارسال نشد"). */
-    val failed: Boolean = false
+    val failed: Boolean = false,
+    /** The other side confirmed it saw this outgoing message. */
+    val read: Boolean = false
 )
 
 @Serializable

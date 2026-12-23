@@ -15,7 +15,27 @@ object Msg {
     const val PONG = 10
     const val BYE = 11
     const val PROGRESS = 12
+    /** The other side opened the chat: mark our outgoing messages as read. */
+    const val READ = 13
+    /** The other side asks us to send a specific file. */
+    const val REQUEST = 14
 }
+
+@Serializable
+data class ReadMsg(val at: Long = 0L)
+
+@Serializable
+data class RequestMsg(val text: String = "", val at: Long = 0L)
+
+/** Group invitation encoded inside a QR code. */
+@Serializable
+data class GroupInvite(
+    val id: String,
+    val name: String,
+    val memberIds: List<String> = emptyList(),
+    val ownerId: String = "",
+    val ownerName: String = ""
+)
 
 @Serializable
 data class Hello(

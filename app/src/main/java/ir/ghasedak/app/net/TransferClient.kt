@@ -14,7 +14,11 @@ import ir.ghasedak.app.core.HelloAck
 import ir.ghasedak.app.core.Msg
 import ir.ghasedak.app.core.Offer
 import ir.ghasedak.app.core.OfferReply
+import ir.ghasedak.app.core.ReadMsg
+import ir.ghasedak.app.core.RequestMsg
 import ir.ghasedak.app.core.TextMsg
+
+enum class TextSendResult { FAILED, SENT, READ }
 import ir.ghasedak.app.core.UpdateMeta
 import ir.ghasedak.app.core.Wire
 import ir.ghasedak.app.data.Core
@@ -383,7 +387,7 @@ class TransferClient(private val core: Core) {
      * shows "connected" without asking anything. Returns the peer with the
      * address/port it really answered on, or null when unreachable.
      */
-    fun handshake(peer: PeerDevice, token: String): PeerDevice? {
+    fun handshake(peer: PeerDevice, token: String, via: String = "qr"): PeerDevice? {
         var socket: Socket? = null
         var wire: Wire? = null
         try {
@@ -399,7 +403,7 @@ class TransferClient(private val core: Core) {
                 versionCode = BuildConfig.VERSION_CODE,
                 port = core.port,
                 pair = true,
-                via = "qr"
+                via = via
             )
             wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
             s.soTimeout = PAIRING_TIMEOUT_MS
@@ -517,12 +521,13 @@ class TransferClient(private val core: Core) {
         }
     }
 
-    fun sendText(peer: PeerDevice, text: String): Boolean {
+    /** Opens the paired, encrypted channel used for short control messages. */
+    private fun connectBoxed(peer: PeerDevice): Pair<Socket, Wire>? {
         var socket: Socket? = null
         var wire: Wire? = null
         try {
-            if (peer.addresses().isEmpty() || peer.port <= 0) return false
-            val s = openSocket(peer, CONNECT_TIMEOUT_MS) ?: return false
+            if (peer.addresses().isEmpty() || peer.port <= 0) return null
+            val s = openSocket(peer, CONNECT_TIMEOUT_MS) ?: return null
             socket = s
             wire = Wire(s.getInputStream(), s.getOutputStream())
             val hello = Hello(
@@ -535,10 +540,10 @@ class TransferClient(private val core: Core) {
             )
             wire.writeRaw(json.encodeToString(Hello.serializer(), hello).toByteArray(Charsets.UTF_8))
             s.soTimeout = PAIRING_TIMEOUT_MS
-            val ackRaw = wire.readRaw() ?: return false
-            if (ackRaw.size > MAX_ACK_BYTES) return false
+            val ackRaw = wire.readRaw() ?: return null
+            if (ackRaw.size > MAX_ACK_BYTES) return null
             val ack = json.decodeFromString(HelloAck.serializer(), String(ackRaw, Charsets.UTF_8))
-            if (!ack.ok || ack.publicKey.isBlank()) return false
+            if (!ack.ok || ack.publicKey.isBlank()) return null
             core.rememberPeerAddress(
                 id = ack.id,
                 name = ack.name,
@@ -552,22 +557,75 @@ class TransferClient(private val core: Core) {
             val key = Crypto.deriveKey(core.keyPair.private, Crypto.decodePublic(ack.publicKey), salt)
             wire.setBox(CryptoBox(key))
             s.soTimeout = READ_TIMEOUT_MS
+            return s to wire
+        } catch (_: Exception) {
+            runCatching { wire?.close() }
+            runCatching { socket?.close() }
+            return null
+        }
+    }
+
+    fun sendText(peer: PeerDevice, text: String): TextSendResult {
+        val opened = connectBoxed(peer) ?: return TextSendResult.FAILED
+        val (s, wire) = opened
+        return try {
             wire.send(
                 Msg.TEXT,
                 json.encodeToString(TextMsg.serializer(), TextMsg(text, System.currentTimeMillis()))
             )
             // Only the receiver's positive acknowledgement counts as sent.
-            val reply = runCatching { wire.receive() }.getOrNull() ?: return false
-            if (reply.type != Msg.FILE_ACK) return false
+            val reply = runCatching { wire.receive() }.getOrNull() ?: return TextSendResult.FAILED
+            if (reply.type != Msg.FILE_ACK) return TextSendResult.FAILED
             val ackText = runCatching {
                 json.decodeFromString(FileAck.serializer(), reply.header)
-            }.getOrNull() ?: return false
-            return ackText.ok
+            }.getOrNull() ?: return TextSendResult.FAILED
+            if (ackText.ok) TextSendResult.SENT else TextSendResult.FAILED
         } catch (_: Exception) {
-            return false
+            TextSendResult.FAILED
         } finally {
-            runCatching { wire?.close() }
-            runCatching { socket?.close() }
+            runCatching { wire.close() }
+            runCatching { s.close() }
+        }
+    }
+
+    /** Tells [peer] that we opened the conversation and saw its messages. */
+    fun sendRead(peer: PeerDevice): Boolean {
+        val opened = connectBoxed(peer) ?: return false
+        val (s, wire) = opened
+        return try {
+            wire.send(
+                Msg.READ,
+                json.encodeToString(ReadMsg.serializer(), ReadMsg(System.currentTimeMillis()))
+            )
+            true
+        } catch (_: Exception) {
+            false
+        } finally {
+            runCatching { wire.close() }
+            runCatching { s.close() }
+        }
+    }
+
+    /** Asks [peer] to send a file; returns true when it was delivered. */
+    fun sendRequest(peer: PeerDevice, text: String): Boolean {
+        val opened = connectBoxed(peer) ?: return false
+        val (s, wire) = opened
+        return try {
+            wire.send(
+                Msg.REQUEST,
+                json.encodeToString(RequestMsg.serializer(), RequestMsg(text.take(120), System.currentTimeMillis()))
+            )
+            val reply = runCatching { wire.receive() }.getOrNull() ?: return false
+            if (reply.type != Msg.FILE_ACK) return false
+            val ack = runCatching {
+                json.decodeFromString(FileAck.serializer(), reply.header)
+            }.getOrNull() ?: return false
+            ack.ok
+        } catch (_: Exception) {
+            false
+        } finally {
+            runCatching { wire.close() }
+            runCatching { s.close() }
         }
     }
 
@@ -643,6 +701,7 @@ class TransferClient(private val core: Core) {
         private const val SERVER_PORT_LAST = 8807
         private const val PAIRING_TIMEOUT_MS = 95_000
         private const val READ_TIMEOUT_MS = 120_000
+        private const val READ_RECEIPT_TIMEOUT_MS = 4_000
         private const val MAX_ACK_BYTES = 64 * 1024
 
         /** Server's FILE_ACK message when the delta patch did not apply. */

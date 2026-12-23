@@ -118,6 +118,7 @@ fun ScanScreen(
         )
     }
     var queued by remember { mutableStateOf<QrPayload?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
     var connectingTo by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var code by remember { mutableStateOf("") }
@@ -355,6 +356,11 @@ fun ScanScreen(
                     lifecycleOwner = lifecycleOwner,
                     onRequestPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
                     onError = { message = it },
+                    onGroupInvite = { invite ->
+                        val group = core.joinGroupByInvite(invite)
+                        message = null
+                        notice = "به گروه «${group.name}» پیوستی؛ در تب گروه‌ها ببینش."
+                    },
                     onPayload = { payload ->
                         val now = SystemClock.elapsedRealtime()
                         val cooling = payload.id == cooldownId && now < cooldownUntil
@@ -411,6 +417,14 @@ fun ScanScreen(
                 message!!,
                 style = MaterialTheme.typography.bodySmall,
                 color = c.error,
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp)
+            )
+        }
+        if (notice != null) {
+            Text(
+                notice!!,
+                style = MaterialTheme.typography.bodySmall,
+                color = c.success,
                 modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp)
             )
         }
@@ -553,6 +567,7 @@ private fun ScanPanel(
     lifecycleOwner: androidx.lifecycle.LifecycleOwner,
     onRequestPermission: () -> Unit,
     onError: (String) -> Unit,
+    onGroupInvite: (ir.ghasedak.app.core.GroupInvite) -> Unit,
     onPayload: (QrPayload) -> Unit
 ) {
     val c = LocalG.current
@@ -587,7 +602,9 @@ private fun ScanPanel(
                                 if (text == null) return@setAnalyzer
                                 val payload = core.parseQr(text)
                                 if (payload == null) {
-                                    onError("این بارکد مربوط به قاصدک نیست")
+                                    val invite = core.parseGroupInvite(text)
+                                    if (invite != null) onGroupInvite(invite)
+                                    else onError("این بارکد مربوط به قاصدک نیست")
                                 } else if (payload.id != core.deviceId) {
                                     onPayload(payload)
                                 }

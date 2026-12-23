@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Insights
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Notifications
@@ -85,6 +86,7 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
     var changePinStep by remember { mutableStateOf(0) } // 0 off, 1 verify current, 2 set new
     var timeoutDialog by remember { mutableStateOf(false) }
     var clearDialog by remember { mutableStateOf(false) }
+    var nickTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     LazyColumn(
         Modifier.fillMaxSize().padding(horizontal = 18.dp),
@@ -205,6 +207,37 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
                         }
                     }
                 }
+                DividerLine()
+                Text(
+                    "اندازهٔ نوشته‌ها",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = c.text
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        "کوچک" to 0.88f,
+                        "عادی" to 1f,
+                        "بزرگ" to 1.15f
+                    ).forEach { (label, value) ->
+                        val active = kotlin.math.abs(settings.fontScale - value) < 0.02f
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (active) c.primarySoft else c.surfaceAlt)
+                                .clickable { core.updateSettings { it.copy(fontScale = value) } }
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                label,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (active) c.primary else c.muted
+                            )
+                        }
+                    }
+                }
             }
             Spacer(Modifier.height(14.dp))
         }
@@ -214,6 +247,20 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
                 SectionHeader(title = "شبکه", icon = Icons.Rounded.Wifi)
                 RowLabel("آدرس این دستگاه", Fmt.fa("${core.qrPayload().ip}:${core.port}"))
                 RowLabel("پورت کشف", Fmt.fa("8788"))
+                DividerLine()
+                SettingRow(
+                    title = "وای‌فای دایرکت خودکار",
+                    subtitle = "به‌محض باز شدن برنامه، دستگاه آمادهٔ اتصال مستقیم شود (بدون مودم)",
+                    trailing = {
+                        Switch(
+                            checked = settings.autoDirectLink,
+                            onCheckedChange = { on ->
+                                core.updateSettings { it.copy(autoDirectLink = on) }
+                                if (on) runCatching { core.wifiDirect.ensureGroup() }
+                            }
+                        )
+                    }
+                )
                 DividerLine()
                 SettingRow(
                     title = "بدون روتر (وای‌فای دایرکت)",
@@ -334,6 +381,9 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
                                     color = c.muted
                                 )
                             }
+                            TextButton(onClick = {
+                                nickTarget = peer.id to (settings.nicknames[peer.id] ?: peer.name)
+                            }) { Text("نام") }
                             TextButton(onClick = { core.untrustPeer(peer.id) }) {
                                 Text("حذف", color = c.error)
                             }
@@ -406,6 +456,19 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
                     subtitle = "در تب «انتقال» بخش «دریافتی‌ها»: عکس، فیلم، آهنگ، فایل و APK",
                     onClick = onBack
                 )
+            }
+            Spacer(Modifier.height(14.dp))
+        }
+
+        item {
+            GCard {
+                SectionHeader(title = "آمار انتقال", icon = Icons.Rounded.Insights)
+                val done = state.history.filter { it.status == ir.ghasedak.app.data.TransferStatus.DONE }
+                val sent = done.filter { it.direction == ir.ghasedak.app.data.Direction.OUT }
+                val got = done.filter { it.direction == ir.ghasedak.app.data.Direction.IN }
+                RowLabel("فرستاده‌شده", Fmt.fa("${sent.size} فایل · ${Fmt.size(sent.sumOf { it.size })}"))
+                RowLabel("دریافت‌شده", Fmt.fa("${got.size} فایل · ${Fmt.size(got.sumOf { it.size })}"))
+                RowLabel("مجموع انتقال‌ها", Fmt.fa("${done.size}"))
             }
             Spacer(Modifier.height(14.dp))
         }
@@ -488,6 +551,39 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
                 }) { Text("ذخیره") }
             },
             dismissButton = { TextButton(onClick = { nameDialog = false }) { Text("لغو") } }
+        )
+    }
+
+    if (nickTarget != null) {
+        val target = nickTarget!!
+        var value by remember(target.first) { mutableStateOf(target.second) }
+        AlertDialog(
+            onDismissRequest = { nickTarget = null },
+            title = { Text("نام مستعار دستگاه") },
+            text = {
+                Column {
+                    Text(
+                        "این نام فقط روی گوشی خودت نمایش داده می‌شود.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = value,
+                        onValueChange = { value = it },
+                        singleLine = true,
+                        placeholder = { Text("مثلاً گوشی علی") },
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    core.setNickname(target.first, value)
+                    nickTarget = null
+                }) { Text("ذخیره") }
+            },
+            dismissButton = { TextButton(onClick = { nickTarget = null }) { Text("لغو") } }
         )
     }
 

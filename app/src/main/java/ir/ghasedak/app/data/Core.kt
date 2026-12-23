@@ -8,6 +8,8 @@ import android.provider.OpenableColumns
 import ir.ghasedak.app.BuildConfig
 import ir.ghasedak.app.core.Crypto
 import ir.ghasedak.app.core.FileMeta
+import ir.ghasedak.app.core.Fmt
+import ir.ghasedak.app.core.GroupInvite
 import ir.ghasedak.app.core.QrPayload
 import ir.ghasedak.app.core.UpdateMeta
 import ir.ghasedak.app.net.Discovery
@@ -169,6 +171,25 @@ class Core(val context: Context) {
     private val _chat = MutableStateFlow<List<ChatMessage>>(emptyList())
     val chat: StateFlow<List<ChatMessage>> = _chat.asStateFlow()
 
+    /** File requests peers sent us, shown in the matching chat. */
+    private val _fileRequests = MutableStateFlow<List<FileRequest>>(emptyList())
+    val fileRequests: StateFlow<List<FileRequest>> = _fileRequests.asStateFlow()
+
+    fun addFileRequest(peerId: String, peerName: String, text: String) {
+        if (peerId.isBlank()) return
+        val request = FileRequest(
+            id = UUID.randomUUID().toString().take(8),
+            peerId = peerId,
+            peerName = peerName,
+            text = text.ifBlank { "یک فایل" }
+        )
+        _fileRequests.value = (listOf(request) + _fileRequests.value).take(30)
+    }
+
+    fun dismissFileRequest(id: String) {
+        _fileRequests.value = _fileRequests.value.filterNot { it.id == id }
+    }
+
     /**
      * Peer that sent the last chat message the user has not seen yet. The
      * bottom bar shows a small dot while this is not blank and the chat tab
@@ -312,6 +333,25 @@ class Core(val context: Context) {
         mutateState { it.copy(settings = block(it.settings)) }
     }
 
+    /** Saves a custom name for a known device and applies it right away. */
+    fun setNickname(peerId: String, nickname: String) {
+        val clean = nickname.trim().take(30)
+        updateSettings { s ->
+            val map = if (clean.isEmpty()) s.nicknames - peerId else s.nicknames + (peerId to clean)
+            s.copy(nicknames = map)
+        }
+        val nick = settings.nicknames
+        peers.value = peers.value.mapValues { (id, peer) ->
+            val wanted = nick[id]?.takeIf { it.isNotBlank() } ?: return@mapValues peer
+            if (peer.name == wanted) peer else peer.copy(name = wanted)
+        }
+    }
+
+    private fun nicknamed(peer: PeerDevice): PeerDevice {
+        val wanted = _state.value.settings.nicknames[peer.id]?.takeIf { it.isNotBlank() } ?: return peer
+        return if (peer.name == wanted) peer else peer.copy(name = wanted)
+    }
+
     fun setDeviceName(name: String) {
         val clean = name.trim().take(30)
         if (clean.isEmpty()) return
@@ -416,11 +456,40 @@ class Core(val context: Context) {
                         runCatching { wifiDirect.refresh() }
                         runCatching { wifiDirect.discover() }
                     }
+                    // Keep this phone joinable while nobody is connected, so
+                    // the other phone can join with one tap or a code.
+                    if (settings.autoDirectLink && !st.groupFormed &&
+                        activeSessions.value.isEmpty() &&
+                        runCatching { hotspot.state.value.active }.getOrDefault(false).not() &&
+                        _connectedPeers.value.values.none { System.currentTimeMillis() - it < 60_000 }
+                    ) {
+                        prepareDirectLink()
+                    }
                 }
             }
         }
 
-        discovery.onPeerAppeared = { peer -> engine.onPeerAvailable(peer) }
+        // SHAREit-style: as soon as the app opens, this phone becomes
+        // joinable through a Wi-Fi Direct group (no router needed). Code
+        // pairing from the other phone can then join this group directly.
+        scope.launch {
+            delay(900)
+            runCatching {
+                if (!settings.autoDirectLink) return@runCatching
+                if (!Net.wifiEnabled(context)) return@runCatching
+                if (!WifiDirect.hasPermission(context)) return@runCatching
+                val st = runCatching { wifiDirect.state.value }.getOrNull() ?: return@runCatching
+                if (!st.supported) return@runCatching
+                if (st.groupFormed) return@runCatching
+                if (activeSessions.value.isNotEmpty()) return@runCatching
+                prepareDirectLink()
+            }
+        }
+
+        discovery.onPeerAppeared = { peer ->
+            engine.onPeerAvailable(peer)
+            maybeAutoReconnect(peer)
+        }
         scope.launch { cleanStagedCopies() }
         scope.launch { pruneOldHistory() }
 
@@ -629,6 +698,45 @@ class Core(val context: Context) {
 
     fun updateGroup(group: Group) {
         mutateState { st -> st.copy(groups = st.groups.map { if (it.id == group.id) group else it }) }
+    }
+
+    /** QR invitation text for a group, carrying its id, name and owner. */
+    fun groupInvite(group: Group): GroupInvite = GroupInvite(
+        id = group.id,
+        name = group.name,
+        memberIds = group.memberIds,
+        ownerId = deviceId,
+        ownerName = deviceName
+    )
+
+    fun groupInviteText(group: Group): String =
+        json.encodeToString(GroupInvite.serializer(), groupInvite(group))
+
+    fun parseGroupInvite(text: String): GroupInvite? =
+        runCatching { json.decodeFromString(GroupInvite.serializer(), text) }
+            .getOrNull()
+            ?.takeIf { it.id.isNotBlank() && it.name.isNotBlank() }
+
+    /** Joins the group carried by a scanned QR code; reuses it if already known. */
+    fun joinGroupByInvite(invite: GroupInvite): Group {
+        val ownerIds = listOf(invite.ownerId).filter { it.isNotBlank() && it != deviceId }
+        val existing = _state.value.groups.firstOrNull { it.id == invite.id }
+        if (existing != null) {
+            val merged = existing.copy(
+                name = existing.name.ifBlank { invite.name },
+                memberIds = (existing.memberIds + ownerIds).distinct()
+            )
+            updateGroup(merged)
+            return merged
+        }
+        val group = Group(
+            id = invite.id,
+            name = invite.name.trim(),
+            memberIds = ownerIds.distinct(),
+            createdAt = System.currentTimeMillis()
+        )
+        mutateState { it.copy(groups = it.groups + group) }
+        return group
     }
 
     fun deleteGroup(id: String) {
@@ -873,6 +981,19 @@ class Core(val context: Context) {
         val idx = list.indexOfFirst { it.id == item.id }
         if (idx >= 0) list[idx] = item else list.add(0, item)
         _transfers.value = list
+        if (item.status == TransferStatus.ACTIVE || item.status == TransferStatus.PAUSED) {
+            Notify.transferProgress(
+                context = context,
+                id = item.id,
+                name = item.fileName,
+                done = item.bytesDone,
+                total = item.size,
+                incoming = item.direction == Direction.IN,
+                speedText = if (item.speed > 0) Fmt.speed(item.speed) else ""
+            )
+        } else if (item.isFinished) {
+            Notify.cancelProgress(context, item.id)
+        }
         if (persist) {
             val st = _state.value
             _state.value = st.copy(
@@ -930,6 +1051,11 @@ class Core(val context: Context) {
     fun sendChat(peer: PeerDevice, text: String) {
         if (text.isBlank()) return
         engine.enqueueText(peer, text)
+    }
+
+    fun sendFileRequest(peer: PeerDevice, text: String) {
+        if (text.isBlank()) return
+        engine.enqueueRequest(peer, text.trim())
     }
 
     fun sendChannelVersion(channelId: String, targets: List<PeerDevice>) {
@@ -1102,10 +1228,12 @@ class Core(val context: Context) {
         val clean = code.filter { it.isDigit() }
         if (clean.length != 6) return null
         return withContext(Dispatchers.IO) {
-            val deadline = System.currentTimeMillis() + 15_000
+            val startAt = System.currentTimeMillis()
+            val deadline = startAt + 18_000
             var lastSweep = 0L
             var lastTcpSweep = 0L
             val checked = HashMap<String, Long>()
+            val triedP2p = HashSet<String>()
             while (System.currentTimeMillis() < deadline) {
                 val now = System.currentTimeMillis()
                 if (now - lastSweep > 1200) {
@@ -1142,6 +1270,37 @@ class Core(val context: Context) {
                     if (found != null) {
                         markLinked(found, "code")
                         return@withContext found
+                    }
+                }
+                // No router around? Join the phone that holds this code over
+                // Wi-Fi Direct, exactly like scanning its QR code would, and
+                // send the code as the pairing token.
+                if (now - startAt > 3500 &&
+                    WifiDirect.hasPermission(context) &&
+                    pendingP2pLink == null
+                ) {
+                    val wd = runCatching { wifiDirect.state.value }.getOrNull()
+                    if (wd != null && wd.supported) {
+                        // We may be hosting our own group from app start; the
+                        // phone holding the code must be the host instead.
+                        if (wd.groupFormed && wd.groupOwner) {
+                            withContext(Dispatchers.Main) { runCatching { wifiDirect.removeGroup() } }
+                            delay(900)
+                        }
+                        val target = wd.peers.firstOrNull {
+                            it.available && it.address.isNotBlank() && it.address !in triedP2p
+                        }
+                        if (target != null) {
+                            triedP2p.add(target.address)
+                            val left = (deadline - System.currentTimeMillis()).coerceAtLeast(3000)
+                            val joined = withTimeoutOrNull(left) {
+                                connectP2pDevice(target.address, target.name, clean)
+                            }
+                            if (joined != null) {
+                                markLinked(joined, "p2p")
+                                return@withContext joined
+                            }
+                        }
                     }
                 }
                 delay(350)
@@ -1209,7 +1368,7 @@ class Core(val context: Context) {
      * secrets survive repeated announcements.
      */
     private fun mergePeer(existing: PeerDevice?, incoming: PeerDevice): PeerDevice {
-        if (existing == null) return incoming
+        if (existing == null) return nicknamed(incoming)
         val incomingIp = incoming.ip.takeIf { it.isNotBlank() && it != "0.0.0.0" }
         val existingIp = existing.ip.takeIf { it.isNotBlank() && it != "0.0.0.0" }
         // An address that just answered on a real connection wins; otherwise
@@ -1227,7 +1386,7 @@ class Core(val context: Context) {
             incoming.port in 1024..65535 -> incoming.port
             else -> existing.port
         }
-        return incoming.copy(
+        return nicknamed(incoming.copy(
             ip = primary,
             port = port,
             altIps = others,
@@ -1236,7 +1395,7 @@ class Core(val context: Context) {
             fingerprint = incoming.fingerprint.ifBlank { existing.fingerprint },
             versionCode = maxOf(incoming.versionCode, existing.versionCode),
             lastSeen = maxOf(incoming.lastSeen, existing.lastSeen)
-        )
+        ))
     }
 
     /**
@@ -1589,15 +1748,16 @@ class Core(val context: Context) {
      * Direct tabs), no QR needed. The device owner gets one pairing prompt,
      * or nothing at all when the two phones already trust each other.
      */
-    suspend fun connectP2pDevice(address: String, name: String): PeerDevice? {
+    suspend fun connectP2pDevice(address: String, name: String, token: String = ""): PeerDevice? {
         if (!Net.wifiEnabled(context)) return null
         if (!WifiDirect.hasPermission(context)) return null
         releaseHotspotJoin()
         val link = CompletableDeferred<PeerDevice?>()
         pendingP2pLink = link
         // Empty token: the other phone asks its user once, or accepts silently
-        // when we are already trusted.
-        pendingP2pToken = ""
+        // when we are already trusted. A typed pairing code goes along as the
+        // token so the group owner accepts without any prompt.
+        pendingP2pToken = token
         withContext(Dispatchers.Main) {
             runCatching {
                 wifiDirect.joinGroup(address, name) { ok -> if (!ok) link.complete(null) }
@@ -1689,6 +1849,32 @@ class Core(val context: Context) {
         announceLink(fresh.id, fresh.name, incoming = false, method = method)
     }
 
+    private val reconnectTriedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /**
+     * The last device we were linked with just showed up again: reconnect by
+     * itself (trusted peers need no prompt) so the user can keep sending.
+     */
+    private fun maybeAutoReconnect(peer: PeerDevice) {
+        if (peer.id.isBlank() || peer.id != settings.lastPeerId) return
+        val now = System.currentTimeMillis()
+        val linked = _connectedPeers.value[peer.id]
+        if (linked != null && now - linked < 90_000) return
+        if (activeSessions.value.containsKey(peer.id)) return
+        if (pendingP2pLink != null || directSetupJob?.isActive == true) return
+        val lastTry = reconnectTriedAt[peer.id] ?: 0L
+        if (now - lastTry < 15_000) return
+        reconnectTriedAt[peer.id] = now
+        scope.launch(Dispatchers.IO) {
+            val via = _linkMethods.value[peer.id]?.takeIf { it.isNotBlank() } ?: "wifi"
+            val token = peer.pairToken.ifBlank { _token.value }
+            val fresh = runCatching { engine.handshake(peer, token, via) }.getOrNull() ?: return@launch
+            if (fresh.id.isNotBlank()) {
+                markLinked(fresh, via)
+            }
+        }
+    }
+
     /** The other phone just scanned our QR code or typed our code; tell the user. */
     fun onPeerLinked(peerId: String, peerName: String, method: String = "wifi") {
         announceLink(peerId, peerName, incoming = true, method = method)
@@ -1709,6 +1895,11 @@ class Core(val context: Context) {
         )
         _connectedPeers.value = _connectedPeers.value + (peerId to System.currentTimeMillis())
         _linkMethods.value = _linkMethods.value + (peerId to method.ifBlank { "wifi" })
+        if (settings.lastPeerId != peerId) {
+            runCatching {
+                mutateState { it.copy(settings = it.settings.copy(lastPeerId = peerId)) }
+            }
+        }
     }
 
     fun focusTransfers(tab: Int) {
@@ -1767,7 +1958,8 @@ class Core(val context: Context) {
         peerName: String,
         fromMe: Boolean,
         text: String,
-        failed: Boolean = false
+        failed: Boolean = false,
+        read: Boolean = false
     ) {
         val clean = text.trim()
         if (clean.isEmpty() || peerId.isBlank()) return
@@ -1778,7 +1970,8 @@ class Core(val context: Context) {
             fromMe = fromMe,
             text = clean,
             at = System.currentTimeMillis(),
-            failed = failed
+            failed = failed,
+            read = read
         )
         _chat.value = (_chat.value + message).takeLast(500)
         // Incoming chat no longer interrupts with a popup; the «چت» tab gets
@@ -1786,6 +1979,29 @@ class Core(val context: Context) {
         if (!fromMe && chatVisiblePeer != peerId) {
             _unreadChatPeer.value = peerId
         }
+        schedulePersist()
+    }
+
+    /** Tells [peer] that this conversation is on screen (read receipt). */
+    fun notifyChatRead(peer: PeerDevice?) {
+        if (peer == null) return
+        engine.sendReadNotice(peer)
+    }
+
+    /** Marks all our outgoing messages to [peerId] as read (read receipt). */
+    fun markChatRead(peerId: String) {
+        if (peerId.isBlank()) return
+        val list = _chat.value
+        if (list.none { it.peerId == peerId && it.fromMe && !it.read && !it.failed }) return
+        _chat.value = list.map {
+            if (it.peerId == peerId && it.fromMe && !it.failed) it.copy(read = true) else it
+        }
+        schedulePersist()
+    }
+
+    /** Deletes one message from the local conversation. */
+    fun deleteChat(messageId: String) {
+        _chat.value = _chat.value.filterNot { it.id == messageId }
         schedulePersist()
     }
 
@@ -1823,9 +2039,10 @@ class Core(val context: Context) {
         versionCode: Int,
         versionName: String = "",
         packageName: String = "",
-        isUpdate: Boolean = false
+        isUpdate: Boolean = false,
+        sha256: String? = null
     ) {
-        _pendingInstall.value = InstallOffer(path, versionCode, versionName, packageName, isUpdate)
+        _pendingInstall.value = InstallOffer(path, versionCode, versionName, packageName, isUpdate, sha256)
     }
 
     /**
@@ -1863,7 +2080,8 @@ class Core(val context: Context) {
                     versionCode = newCode,
                     versionName = newName,
                     packageName = pkg,
-                    isUpdate = installed != null
+                    isUpdate = installed != null,
+                    sha256 = Crypto.sha256File(file)
                 )
             }
         }
@@ -1871,6 +2089,29 @@ class Core(val context: Context) {
 
     fun clearInstallOffer() {
         _pendingInstall.value = null
+    }
+
+    // Files/text handed over from Android's own Share menu (ACTION_SEND).
+    private val _sharedUris = MutableStateFlow<List<String>>(emptyList())
+    val sharedUris: StateFlow<List<String>> = _sharedUris.asStateFlow()
+    private val _sharedText = MutableStateFlow("")
+    val sharedText: StateFlow<String> = _sharedText.asStateFlow()
+
+    fun offerSharedUris(uris: List<String>) {
+        if (uris.isEmpty()) return
+        _sharedUris.value = (_sharedUris.value + uris).distinct()
+    }
+
+    fun consumeSharedUris() {
+        _sharedUris.value = emptyList()
+    }
+
+    fun offerSharedText(text: String) {
+        if (text.isNotBlank()) _sharedText.value = text
+    }
+
+    fun consumeSharedText() {
+        _sharedText.value = ""
     }
 }
 
@@ -1887,7 +2128,8 @@ data class InstallOffer(
     val versionCode: Int,
     val versionName: String = "",
     val packageName: String = "",
-    val isUpdate: Boolean = false
+    val isUpdate: Boolean = false,
+    val sha256: String? = null
 )
 
 data class OutgoingFile(

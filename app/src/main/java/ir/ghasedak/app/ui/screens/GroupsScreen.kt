@@ -2,6 +2,7 @@ package ir.ghasedak.app.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +26,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -43,10 +45,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ir.ghasedak.app.core.Fmt
+import ir.ghasedak.app.core.Qr
 import ir.ghasedak.app.data.Core
 import ir.ghasedak.app.data.Group
 import ir.ghasedak.app.data.PeerDevice
@@ -177,6 +182,7 @@ private fun GroupDetail(
 ) {
     val c = LocalG.current
     var addDialog by remember { mutableStateOf(false) }
+    var inviteDialog by remember { mutableStateOf(false) }
     val members = group.memberIds.mapNotNull { id -> peers.firstOrNull { it.id == id } }
     val unknown = group.memberIds.size - members.size
 
@@ -194,6 +200,9 @@ private fun GroupDetail(
                 color = c.text,
                 modifier = Modifier.weight(1f)
             )
+            IconButton(onClick = { inviteDialog = true }) {
+                Icon(Icons.Rounded.QrCode2, "دعوت با بارکد", tint = c.primary)
+            }
             IconButton(onClick = { core.deleteGroup(group.id); onBack() }) {
                 Icon(Icons.Rounded.Delete, "حذف گروه", tint = c.error)
             }
@@ -278,6 +287,42 @@ private fun GroupDetail(
                 onClick = onSend
             )
         }
+    }
+
+    if (inviteDialog) {
+        val text = remember(group.id, group.name, group.memberIds.size) {
+            runCatching { core.groupInviteText(group) }.getOrDefault("")
+        }
+        val bitmap = remember(text) {
+            if (text.isBlank()) null else runCatching { Qr.encode(text, 640) }.getOrNull()
+        }
+        AlertDialog(
+            onDismissRequest = { inviteDialog = false },
+            title = { Text("دعوت به گروه") },
+            text = {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (bitmap != null) {
+                        Image(
+                            bitmap = bitmap.asImageBitmap(),
+                            contentDescription = "بارکد دعوت گروه",
+                            modifier = Modifier.size(220.dp).clip(RoundedCornerShape(16.dp))
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "دوستت این بارکد را در بخش «اتصال» اسکن کند تا همین گروه را داشته باشد.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.muted,
+                            textAlign = TextAlign.Center
+                        )
+                    } else {
+                        Text("ساخت بارکد ممکن نشد.", color = c.muted)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { inviteDialog = false }) { Text("بستن") }
+            }
+        )
     }
 
     if (addDialog) {

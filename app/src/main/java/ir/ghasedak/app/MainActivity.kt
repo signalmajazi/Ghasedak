@@ -1,5 +1,6 @@
 package ir.ghasedak.app
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -27,6 +28,7 @@ import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -37,20 +39,27 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
@@ -76,7 +85,10 @@ import ir.ghasedak.app.ui.screens.UpdatesScreen
 import ir.ghasedak.app.ui.theme.GhasedakTheme
 import ir.ghasedak.app.ui.theme.LocalG
 import ir.ghasedak.app.ui.theme.appBackgroundBrush
+import ir.ghasedak.app.util.ApkCheck
 import ir.ghasedak.app.util.ApkInstaller
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 
 class MainActivity : FragmentActivity() {
@@ -84,10 +96,16 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val core = Core.init(applicationContext)
+        handleShareIntent(intent, core)
         setContent {
             val state by core.state.collectAsStateWithLifecycle()
             GhasedakTheme(mode = state.settings.themeMode) {
-                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                val baseDensity = LocalDensity.current
+                val scale = state.settings.fontScale.coerceIn(0.85f, 1.3f)
+                CompositionLocalProvider(
+                    LocalLayoutDirection provides LayoutDirection.Rtl,
+                    LocalDensity provides Density(baseDensity.density, baseDensity.fontScale * scale)
+                ) {
                     LockGate(core) {
                         SetupGate(core) {
                             AppRoot(core)
@@ -96,6 +114,32 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShareIntent(intent, Core.init(applicationContext))
+    }
+
+    /** Files or text shared from another app land on the Send screen. */
+    @Suppress("DEPRECATION")
+    private fun handleShareIntent(intent: Intent?, core: Core) {
+        if (intent == null) return
+        val uris = ArrayList<String>()
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val stream = intent.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM)
+                if (stream != null) uris.add(stream.toString())
+                val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty()
+                if (uris.isEmpty() && text.isNotBlank()) core.offerSharedText(text)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val streams = intent.getParcelableArrayListExtra<android.net.Uri>(Intent.EXTRA_STREAM)
+                streams?.forEach { if (it != null) uris.add(it.toString()) }
+            }
+        }
+        if (uris.isNotEmpty()) core.offerSharedUris(uris)
     }
 }
 
@@ -127,6 +171,15 @@ private fun AppRoot(core: Core) {
     val pairRequests by core.pairRequests.collectAsStateWithLifecycle()
     val lastLink by core.lastLink.collectAsStateWithLifecycle()
     val transfers by core.transfers.collectAsStateWithLifecycle()
+    val sharedUris by core.sharedUris.collectAsStateWithLifecycle()
+    val sharedText by core.sharedText.collectAsStateWithLifecycle()
+
+    // Something was shared from another app: land on the Send screen.
+    LaunchedEffect(sharedUris.isNotEmpty(), sharedText.isNotBlank()) {
+        if (sharedUris.isNotEmpty() || sharedText.isNotBlank()) {
+            nav.navigate("send") { launchSingleTop = true }
+        }
+    }
 
     // A new chat message no longer interrupts with a popup: the «چت» tab gets
     // a small dot instead, and opening that conversation clears it.
@@ -144,6 +197,22 @@ private fun AppRoot(core: Core) {
             "به «${link.peerName}» متصل شدید ✅\nروش اتصال: $how — حالا می‌توانید چت و فایل بفرستید."
         }
         snackbar.showSnackbar(text, duration = SnackbarDuration.Long)
+    }
+
+    // After the system installer closes, confirm that the remembered update
+    // really landed and tell the user which version is installed now.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val message = ApkInstaller.checkPostInstall(core.context)
+                if (message != null) {
+                    snackbar.showSnackbar(message, duration = SnackbarDuration.Long)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // When a file starts arriving, go straight to the incoming list so the
@@ -341,8 +410,25 @@ private fun AppRoot(core: Core) {
 
     val pending = install
     if (pending != null) {
+        var checking by remember(pending.path) { mutableStateOf(true) }
+        var check by remember(pending.path) { mutableStateOf<ApkCheck?>(null) }
+        LaunchedEffect(pending.path) {
+            checking = true
+            check = withContext(Dispatchers.IO) {
+                ApkInstaller.verify(
+                    core.context,
+                    File(pending.path),
+                    expectedPackage = pending.packageName,
+                    expectedVersionCode = pending.versionCode,
+                    expectedVersionName = pending.versionName,
+                    expectedSha256 = pending.sha256
+                )
+            }
+            checking = false
+        }
+        val result = check
         AlertDialog(
-            onDismissRequest = { core.clearInstallOffer() },
+            onDismissRequest = { if (!checking) core.clearInstallOffer() },
             title = {
                 Text(
                     when {
@@ -370,18 +456,66 @@ private fun AppRoot(core: Core) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    Spacer(Modifier.height(10.dp))
+                    when {
+                        checking -> Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "بررسی امنیتی فایل نصب…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        result != null && !result.ok -> Text(
+                            result.reason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        result != null -> {
+                            Text(
+                                "بررسی امنیتی کامل شد: امضا، نام بسته و شمارهٔ نسخه درست است.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            if (result.sha256.isNotBlank()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    Fmt.ltr("SHA-256: " + result.sha256.take(16) + "…"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    val file = File(pending.path)
-                    if (ApkInstaller.canInstall(core.context)) {
-                        ApkInstaller.install(core.context, file)
-                    } else {
-                        ApkInstaller.requestPermission(core.context)
+                TextButton(
+                    enabled = !checking && result?.ok == true,
+                    onClick = {
+                        val r = result ?: return@TextButton
+                        val file = File(pending.path)
+                        if (ApkInstaller.canInstall(core.context)) {
+                            ApkInstaller.markPending(
+                                core.context,
+                                r.packageName,
+                                r.versionCode,
+                                r.versionName
+                            )
+                            val started = ApkInstaller.install(core.context, file)
+                            if (!started) {
+                                snackbar.showSnackbar("باز کردن نصب‌کننده ممکن نشد؛ دوباره تلاش کن.")
+                            }
+                        } else {
+                            ApkInstaller.requestPermission(core.context)
+                        }
+                        core.clearInstallOffer()
                     }
-                    core.clearInstallOffer()
-                }) { Text(if (pending.isUpdate) "بروزرسانی و نصب" else "نصب") }
+                ) { Text(if (pending.isUpdate) "بروزرسانی و نصب" else "نصب") }
             },
             dismissButton = {
                 TextButton(onClick = { core.clearInstallOffer() }) { Text("بعداً") }

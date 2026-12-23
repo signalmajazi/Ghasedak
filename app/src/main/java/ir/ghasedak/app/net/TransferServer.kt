@@ -13,6 +13,8 @@ import ir.ghasedak.app.core.HelloAck
 import ir.ghasedak.app.core.Msg
 import ir.ghasedak.app.core.Offer
 import ir.ghasedak.app.core.OfferReply
+import ir.ghasedak.app.core.ReadMsg
+import ir.ghasedak.app.core.RequestMsg
 import ir.ghasedak.app.core.TextMsg
 import ir.ghasedak.app.core.Wire
 import ir.ghasedak.app.data.Core
@@ -331,6 +333,22 @@ class TransferServer(private val core: Core) {
                         )
                     }
 
+                    Msg.READ -> {
+                        // The other side opened our conversation.
+                        core.markChatRead(peer.id)
+                    }
+
+                    Msg.REQUEST -> {
+                        val msg = runCatching {
+                            core.json.decodeFromString(RequestMsg.serializer(), frame.header)
+                        }.getOrNull() ?: continue
+                        core.addFileRequest(peer.id, peer.name, msg.text.take(120))
+                        wire.send(
+                            Msg.FILE_ACK,
+                            core.json.encodeToString(FileAck.serializer(), FileAck("request", true))
+                        )
+                    }
+
                     Msg.OFFER -> {
                         val offer = runCatching {
                             core.json.decodeFromString(Offer.serializer(), frame.header)
@@ -576,7 +594,8 @@ class TransferServer(private val core: Core) {
                         versionCode = update.versionCode,
                         versionName = update.versionName,
                         packageName = update.packageName,
-                        isUpdate = true
+                        isUpdate = true,
+                        sha256 = digest ?: update.sha256
                     )
                 }
             }
@@ -644,7 +663,8 @@ class TransferServer(private val core: Core) {
                         versionCode = update.versionCode,
                         versionName = update.versionName,
                         packageName = update.packageName,
-                        isUpdate = true
+                        isUpdate = true,
+                        sha256 = digest
                     )
                 }
             }

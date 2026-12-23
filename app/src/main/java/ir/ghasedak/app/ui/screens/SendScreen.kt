@@ -2,6 +2,7 @@ package ir.ghasedak.app.ui.screens
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -23,11 +24,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.TextSnippet
@@ -40,6 +45,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -63,7 +69,7 @@ import ir.ghasedak.app.data.PeerDevice
 import ir.ghasedak.app.data.SendDraft
 import ir.ghasedak.app.ui.components.BigActionButton
 import ir.ghasedak.app.ui.components.EmptyState
-import ir.ghasedak.app.ui.components.FileBadge
+import ir.ghasedak.app.ui.components.MediaThumb
 import ir.ghasedak.app.ui.components.GCard
 import ir.ghasedak.app.ui.components.SectionHeader
 import ir.ghasedak.app.ui.theme.LocalG
@@ -103,7 +109,36 @@ fun SendScreen(
 
     val peers by core.peers.collectAsStateWithLifecycle()
     val state by core.state.collectAsStateWithLifecycle()
+    val sharedUris by core.sharedUris.collectAsStateWithLifecycle()
+    val sharedText by core.sharedText.collectAsStateWithLifecycle()
     val groups = state.groups
+
+    // Files handed over from another app's Share menu.
+    LaunchedEffect(sharedUris) {
+        if (sharedUris.isEmpty()) return@LaunchedEffect
+        val incoming = sharedUris
+        val added = withContext(Dispatchers.IO) {
+            incoming.mapNotNull { raw ->
+                runCatching {
+                    core.context.contentResolver.takePersistableUriPermission(
+                        Uri.parse(raw), Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+                runCatching { core.describe(Uri.parse(raw)) }.getOrNull()
+            }
+        }
+        added.forEach { file ->
+            if (selectedFiles.none { it.uri == file.uri }) selectedFiles.add(file)
+        }
+        core.consumeSharedUris()
+    }
+
+    LaunchedEffect(sharedText) {
+        if (sharedText.isBlank()) return@LaunchedEffect
+        textValue = sharedText
+        textDialog = true
+        core.consumeSharedText()
+    }
 
     androidx.compose.runtime.LaunchedEffect(presetPeerIds) {
         presetPeerIds.forEach { id ->
@@ -177,7 +212,37 @@ fun SendScreen(
             item {
                 GCard {
                     SectionHeader(title = "چی می‌فرستی؟", icon = Icons.Rounded.UploadFile)
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PickerTile(
+                        title = "عکس",
+                        icon = Icons.Rounded.Image,
+                        modifier = Modifier.weight(1f)
+                    ) { pickFiles.launch(arrayOf("image/*")) }
+                    PickerTile(
+                        title = "فیلم",
+                        icon = Icons.Rounded.Movie,
+                        modifier = Modifier.weight(1f)
+                    ) { pickFiles.launch(arrayOf("video/*")) }
+                    PickerTile(
+                        title = "آهنگ",
+                        icon = Icons.Rounded.MusicNote,
+                        modifier = Modifier.weight(1f)
+                    ) { pickFiles.launch(arrayOf("audio/*")) }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PickerTile(
+                        title = "APK",
+                        icon = Icons.Rounded.Android,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        pickFiles.launch(
+                            arrayOf(
+                                "application/vnd.android.package-archive",
+                                "application/octet-stream"
+                            )
+                        )
+                    }
                     PickerTile(
                         title = "فایل",
                         icon = Icons.Rounded.Add,
@@ -188,8 +253,11 @@ fun SendScreen(
                         icon = Icons.Rounded.CreateNewFolder,
                         modifier = Modifier.weight(1f)
                     ) { pickFolder.launch(null) }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PickerTile(
-                        title = "متن",
+                        title = "ارسال متن یا لینک",
                         icon = Icons.Rounded.TextSnippet,
                         modifier = Modifier.weight(1f)
                     ) { textDialog = true }
@@ -224,7 +292,7 @@ fun SendScreen(
             items(filesNow, key = { it.fileId }) { file ->
                 GCard(padding = 10.dp) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        FileBadge(file.mime, file.name, size = 38.dp)
+                        MediaThumb(file.uri, file.mime, file.name, size = 38.dp)
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
                             Text(

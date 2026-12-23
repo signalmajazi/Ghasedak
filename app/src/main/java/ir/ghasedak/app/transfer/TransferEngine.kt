@@ -158,23 +158,41 @@ class TransferEngine(private val core: Core) {
     fun probe(peer: PeerDevice, code: String): PeerDevice? = client.probe(peer, code)
 
     /** Blocking "I scanned your code" handshake; returns the reachable peer or null. */
-    fun handshake(peer: PeerDevice, token: String): PeerDevice? = client.handshake(peer, token)
+    fun handshake(peer: PeerDevice, token: String, via: String = "qr"): PeerDevice? =
+        client.handshake(peer, token, via)
 
     /** Wi-Fi Direct: calls the group owner and returns it as a peer, or null. */
     fun registerAt(ownerIp: String, token: String = ""): PeerDevice? =
         client.register(ownerIp, core.port, token)
 
+    /** Sends a read receipt when the user opens a conversation. */
+    fun sendReadNotice(peer: PeerDevice) {
+        scope.launch { client.sendRead(peer) }
+    }
+
+    /** Asks a device to send us a particular file. */
+    fun enqueueRequest(peer: PeerDevice, text: String) {
+        scope.launch { client.sendRequest(peer, text) }
+    }
+
     fun enqueueText(peer: PeerDevice, text: String) {
         scope.launch {
-            var ok = client.sendText(peer, text)
-            if (!ok) {
+            var result = client.sendText(peer, text)
+            if (result == TextSendResult.FAILED) {
                 // The device may have moved to another of its addresses; try
                 // once more with what Core knows right now before giving up.
                 val fresh = core.peers.value[peer.id]
-                if (fresh != null && fresh != peer) ok = client.sendText(fresh, text)
+                if (fresh != null && fresh != peer) result = client.sendText(fresh, text)
             }
             // A failed line stays visible as «ارسال نشد» instead of vanishing.
-            core.addChat(peer.id, peer.name, fromMe = true, text = text, failed = !ok)
+            core.addChat(
+                peer.id,
+                peer.name,
+                fromMe = true,
+                text = text,
+                failed = result == TextSendResult.FAILED,
+                read = result == TextSendResult.READ
+            )
         }
     }
 

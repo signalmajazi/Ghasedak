@@ -27,12 +27,14 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -79,6 +81,7 @@ fun TransfersScreen(core: Core) {
     }
 
     var category by remember { mutableStateOf("همه") }
+    var query by remember { mutableStateOf("") }
 
     val active = transfers.filter { !it.isFinished }
     val incoming = transfers
@@ -86,11 +89,17 @@ fun TransfersScreen(core: Core) {
         .sortedBy { if (it.isFinished) 1 else 0 }
     val history = transfers.filter { it.isFinished }
     val categories = listOf("همه", "عکس", "فیلم", "آهنگ", "فایل", "APK")
-    val list = when (tab) {
+    val needle = query.trim().lowercase()
+    fun matches(item: TransferItem): Boolean =
+        needle.isEmpty() ||
+            item.fileName.lowercase().contains(needle) ||
+            item.peerName.lowercase().contains(needle)
+    val tabList = when (tab) {
         0 -> active
         1 -> if (category == "همه") incoming else incoming.filter { fileCategory(it) == category }
         else -> history
     }
+    val list = tabList.filter { matches(it) }
 
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -155,6 +164,19 @@ fun TransfersScreen(core: Core) {
         }
 
         Spacer(Modifier.height(12.dp))
+
+        if (tab != 0) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
+                placeholder = { Text("جست‌وجوی نام فایل یا دستگاه", style = MaterialTheme.typography.bodySmall) },
+                leadingIcon = { Icon(Icons.Rounded.Search, null, tint = c.muted, modifier = Modifier.size(18.dp)) },
+                shape = RoundedCornerShape(14.dp)
+            )
+            Spacer(Modifier.height(10.dp))
+        }
 
         if (list.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {

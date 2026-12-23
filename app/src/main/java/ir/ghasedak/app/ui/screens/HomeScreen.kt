@@ -130,6 +130,79 @@ fun HomeScreen(
             }
         }
 
+        // Always-visible connection banner: which device we are linked with
+        // and over which transport, or that this phone is ready to be joined.
+        val wdState by core.wifiDirect.state.collectAsStateWithLifecycle()
+        val hsState by core.hotspot.state.collectAsStateWithLifecycle()
+        val code by core.pairingCode.collectAsStateWithLifecycle()
+        val connectedNow = peers.values.filter { connectedIds.contains(it.id) }
+        val readyHint = when {
+            connectedNow.isNotEmpty() -> ""
+            wdState.groupFormed && wdState.groupOwner ->
+                "آمادهٔ اتصال با وای‌فای دایرکت · کد: " + Fmt.ltr(code)
+            hsState.active -> "آمادهٔ اتصال با هات‌اسپات · کد: " + Fmt.ltr(code)
+            else -> ""
+        }
+        if (connectedNow.isNotEmpty() || readyHint.isNotEmpty()) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp)
+                    .padding(bottom = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                connectedNow.take(2).forEach { peer ->
+                    val method = linkMethods[peer.id].orEmpty()
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(c.success.copy(alpha = 0.12f))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            Modifier.size(9.dp).clip(CircleShape).background(c.success)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            Fmt.ltr(peer.name),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = c.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        SoftPill(
+                            text = "متصل · " + linkMethodLabel(method),
+                            color = c.success
+                        )
+                    }
+                }
+                if (connectedNow.isEmpty() && readyHint.isNotEmpty()) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(c.primarySoft)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(Modifier.size(9.dp).clip(CircleShape).background(c.primary))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            Fmt.fa(readyHint),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = c.primary,
+                            maxLines = 2,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+
         LazyColumn(
             Modifier.weight(1f).fillMaxWidth().padding(horizontal = 18.dp),
             contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 4.dp, bottom = 16.dp)
