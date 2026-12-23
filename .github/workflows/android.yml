@@ -34,9 +34,21 @@ jobs:
         continue-on-error: true
         run: |
           set -o pipefail
-          ./gradlew :app:assembleRelease --no-daemon --stacktrace \
-            -PappVersionCode=${{ github.run_number }} \
-            -PappVersionName=1.0.${{ github.run_number }} 2>&1 | tee build.log
+          for attempt in 1 2 3; do
+            echo "Build attempt $attempt"
+            if ./gradlew :app:assembleRelease --no-daemon --stacktrace \
+              -PappVersionCode=${{ github.run_number }} \
+              -PappVersionName=1.0.${{ github.run_number }} 2>&1 | tee build.log; then
+              exit 0
+            fi
+            if grep -qE "429|Too Many Requests|Could not GET|Could not resolve|Connection reset|timed out|Read timed out" build.log; then
+              echo "Transient network error while resolving dependencies; retrying..."
+              sleep 30
+            else
+              exit 1
+            fi
+          done
+          exit 1
 
       - name: Publish build log on failure
         if: steps.build.outcome == 'failure'
