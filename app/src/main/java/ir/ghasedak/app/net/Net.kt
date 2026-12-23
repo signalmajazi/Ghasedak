@@ -47,6 +47,15 @@ object Net {
     @Volatile
     var p2pGroupActive: Boolean = false
 
+    /**
+     * True while this phone is serving its own temporary local hotspot (the
+     * QR screen link). Just like a Wi-Fi Direct group, the process must not
+     * stay pinned to a home Wi-Fi or the SIM: clients of the hotspot live on
+     * another subnet and could never be reached from the pinned network.
+     */
+    @Volatile
+    var localHotspotActive: Boolean = false
+
     /** Application context, set once by Core, so sockets can be pinned to the P2P link. */
     @Volatile
     var appContext: Context? = null
@@ -99,6 +108,7 @@ object Net {
         // as a Network: do not pin traffic to another Wi-Fi or the SIM. With
         // no binding the kernel route for 192.168.49.0/24 (p2p0) is used.
         if (p2pGroupActive) return null
+        if (localHotspotActive) return null
         heldWifiNetwork?.let { held ->
             val stillUp = runCatching {
                 val cm = context.applicationContext
@@ -275,7 +285,7 @@ object Net {
             bindProcessToLocalNetwork(app)
             return
         }
-        val p2pUp = p2pGroupActive || findP2pNetwork() != null
+        val p2pUp = p2pGroupActive || localHotspotActive || findP2pNetwork() != null
         val hotspotHeld = boundNetwork != null
         if (!p2pUp && !hotspotHeld) holdLocalWifi(app) else releaseLocalWifi()
         bindProcessToLocalNetwork(app)
@@ -301,8 +311,35 @@ object Net {
             p2pLocalAddress()?.let { local ->
                 runCatching { plain.bind(java.net.InetSocketAddress(local, 0)) }
             }
+        } else if (net == null && target != null && target.isNotBlank() && localHotspotActive) {
+            // The phone that opened the temporary hotspot has no Network
+            // object for it either. Binding to our address on the hotspot's
+            // subnet makes outgoing calls to the joined phone take that
+            // interface instead of the SIM or a home Wi-Fi.
+            localAddressOnSubnet(target)?.let { local ->
+                runCatching { plain.bind(java.net.InetSocketAddress(local, 0)) }
+            }
         }
         return plain
+    }
+
+    /** Our own IPv4 address on any local interface that shares the /24 subnet of [target]. */
+    fun localAddressOnSubnet(target: String): InetAddress? {
+        val interfaces = runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+        }.getOrDefault(emptyList())
+        for (nif in interfaces) {
+            if (!nif.isUp || nif.isLoopback) continue
+            val name = nif.name.lowercase()
+            if (IGNORED_PREFIXES.any { name.startsWith(it) } || name.contains("vpn")) continue
+            val addrs = runCatching { nif.inetAddresses.toList() }.getOrDefault(emptyList())
+            for (a in addrs) {
+                if (a !is Inet4Address || !a.isSiteLocalAddress || a.isLoopbackAddress) continue
+                val host = a.hostAddress ?: continue
+                if (isSameSubnet(target, host)) return a
+            }
+        }
+        return null
     }
 
     /** Our own IPv4 address on the Wi-Fi Direct interface, if a group is up. */

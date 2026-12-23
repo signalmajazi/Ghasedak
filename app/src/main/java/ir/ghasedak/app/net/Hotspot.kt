@@ -83,9 +83,11 @@ class Hotspot(context: Context) {
                 if (ssid.isBlank()) {
                     runCatching { res.close() }
                     reservation = null
+                    Net.localHotspotActive = false
                     _state.value = HotspotState(message = "ساخت شبکهٔ موقت ناموفق بود")
                     return
                 }
+                Net.localHotspotActive = true
                 _state.value = HotspotState(
                     active = true,
                     ssid = ssid,
@@ -97,12 +99,14 @@ class Hotspot(context: Context) {
             override fun onStopped() {
                 starting = false
                 reservation = null
+                Net.localHotspotActive = false
                 _state.value = HotspotState()
             }
 
             override fun onFailed(reason: Int) {
                 starting = false
                 reservation = null
+                Net.localHotspotActive = false
                 _state.value = HotspotState(message = failureText(reason))
                 // ERROR_NO_CHANNEL / ERROR_GENERIC are often transient right
                 // after the radio changed; one short retry usually succeeds.
@@ -133,6 +137,7 @@ class Hotspot(context: Context) {
         starting = false
         runCatching { reservation?.close() }
         reservation = null
+        Net.localHotspotActive = false
         _state.value = HotspotState()
     }
 

@@ -94,17 +94,14 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
         }
     }
 
-    // Be ready to be joined straight away. The setup is single-flight and
-    // opens exactly one link at a time: Wi-Fi Direct first (the SHAREit way),
-    // a temporary local-only hotspot only when a group cannot be created on
-    // this phone - both together used to cancel each other out.
-    LaunchedEffect(wifiOn, p2pGranted, wd.groupFormed, wd.groupOwner, hs.active) {
+    // Be ready to be joined straight away: the QR code carries a temporary
+    // local-only hotspot (SHAREit/Zapya style). If the hotspot cannot be
+    // opened, the phone stays discoverable for Wi-Fi Direct instead.
+    LaunchedEffect(wifiOn, p2pGranted, hs.active) {
         if (!wifiOn) return@LaunchedEffect
         while (true) {
-            val wdState = core.wifiDirect.state.value
             val hsState = core.hotspot.state.value
-            val ready = (wdState.groupFormed && wdState.groupOwner) || hsState.active
-            if (!ready) core.prepareDirectLink()
+            if (!hsState.active) core.prepareDirectLink()
             delay(1500)
         }
     }
@@ -117,7 +114,7 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
     val payloadText = remember(
         token, nonce, state.settings.deviceName, state.settings.privateMode,
         wd.selfAddress, wd.selfName, wd.groupFormed, wd.groupOwner, wd.ownerIp, wifiOn,
-        hs.active, hs.ssid, hs.passphrase, hs.security
+        p2pGranted, hs.active, hs.ssid, hs.passphrase, hs.security
     ) {
         core.json.encodeToString(
             ir.ghasedak.app.core.QrPayload.serializer(),
@@ -127,8 +124,7 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
     val bitmap = remember(payloadText) {
         Qr.encode(payloadText, 720)
     }
-    val p2pReady = wd.supported && wd.groupFormed && wd.groupOwner
-    val directReady = p2pReady || hs.active
+    val p2pDiscoverable = wd.supported && p2pGranted
     val link = lastLink
     val linkedRecently = link != null && link.incoming &&
         System.currentTimeMillis() - link.at < 120_000
@@ -329,8 +325,8 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
                     when {
                         !wifiOn -> "برای اتصال، وای‌فای را روشن کن"
                         wd.supported && !p2pGranted -> "این بارکد را دستگاه مقابل اسکن کند · برای اتصال بدون مودم اجازهٔ «دستگاه‌های نزدیک» را بده"
-                        p2pReady -> "آماده با وای‌فای دایرکت (بدون مودم) · دستگاه مقابل بارکد را اسکن کند"
                         hs.active -> "آماده با شبکهٔ موقت (بدون مودم) · دستگاه مقابل بارکد را اسکن کند"
+                        p2pDiscoverable -> "آماده با وای‌فای دایرکت (بدون مودم) · دستگاه مقابل بارکد را اسکن کند"
                         wd.supported -> "در حال آماده‌سازی اتصال مستقیم… چند لحظه صبر کن و بعد اسکن کن"
                         hs.message != null -> hs.message!!
                         else -> "این بارکد را دستگاه مقابل اسکن کند"
@@ -340,7 +336,7 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
                     modifier = Modifier.fillMaxWidth(),
                     textAlign = TextAlign.Center
                 )
-                if (wifiOn && wd.supported && p2pGranted && !directReady) {
+                if (wifiOn && wd.supported && !hs.active) {
                     Spacer(Modifier.height(6.dp))
                     Text(
                         "تلاش دوباره",

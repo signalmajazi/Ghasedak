@@ -250,13 +250,13 @@ fun SettingsScreen(core: Core, onBack: () -> Unit, onScan: () -> Unit) {
                 DividerLine()
                 SettingRow(
                     title = "وای‌فای دایرکت خودکار",
-                    subtitle = "به‌محض باز شدن برنامه، دستگاه آمادهٔ اتصال مستقیم شود (بدون مودم)",
+                    subtitle = "به‌محض باز شدن برنامه، دستگاه برای اتصال مستقیم (بدون مودم) قابل‌شناسایی باشد",
                     trailing = {
                         Switch(
                             checked = settings.autoDirectLink,
                             onCheckedChange = { on ->
                                 core.updateSettings { it.copy(autoDirectLink = on) }
-                                if (on) runCatching { core.wifiDirect.ensureGroup() }
+                                if (on) runCatching { core.wifiDirect.discover() }
                             }
                         )
                     }

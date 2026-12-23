@@ -264,7 +264,7 @@ fun ScanScreen(
                 p2pLauncher.launch(WifiDirect.requiredPermission())
             }
             is QrConnectResult.Failed -> {
-                if (dataOn) {
+                if (dataOn && payload.hs.isBlank()) {
                     // SIM internet is the usual reason a local-only Wi-Fi link
                     // fails on phones that prefer mobile data. Keep the code
                     // pending and retry by itself the moment data is off.

@@ -123,7 +123,7 @@ data class AppSettings(
     val port: Int = 8787,
     val receiveNotifications: Boolean = true,
     val saveToMediaStore: Boolean = true,
-    /** Create the Wi-Fi Direct group as soon as the app opens (SHAREit style). */
+    /** Keep Wi-Fi Direct discovery running while the app is open (no group is created). */
     val autoDirectLink: Boolean = true,
     /** User-chosen nicknames for known devices (peer id -> name). */
     val nicknames: Map<String, String> = emptyMap(),

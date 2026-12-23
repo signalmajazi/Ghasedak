@@ -187,7 +187,11 @@ class WifiDirect(context: Context) {
                     intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_DEVICE)
                 }
                 if (self != null) {
-                    val address = self.deviceAddress?.takeIf { it.isNotBlank() } ?: _state.value.selfAddress
+                    // On Android 10+ the system hides this phone's real P2P
+                    // MAC from apps and reports 02:00:00:00:00:00 instead.
+                    // Keeping that placeholder would end up in the QR code
+                    // and every scan would try to connect to it and fail.
+                    val address = self.deviceAddress?.takeIf { isUsableAddress(it) } ?: _state.value.selfAddress
                     val name = self.deviceName?.takeIf { it.isNotBlank() } ?: _state.value.selfName
                     val message = if (_state.value.message == null && self.status == WifiP2pDevice.CONNECTED) {
                         "به گروه وصل شد"
@@ -299,7 +303,7 @@ class WifiDirect(context: Context) {
         if (!hasPermission(appContext)) return
         runCatching {
             m.requestDeviceInfo(c) { device: WifiP2pDevice? ->
-                val address = device?.deviceAddress?.takeIf { it.isNotBlank() }
+                val address = device?.deviceAddress?.takeIf { isUsableAddress(it) }
                 val name = device?.deviceName?.takeIf { it.isNotBlank() }
                 if (address != null || name != null) {
                     _state.value = _state.value.copy(
@@ -367,7 +371,7 @@ class WifiDirect(context: Context) {
                         address = d.deviceAddress ?: "",
                         status = d.status
                     )
-                }?.filter { it.address.isNotBlank() }?.sortedBy { if (it.available) 0 else 1 }
+                }?.filter { isUsableAddress(it.address) }?.sortedBy { if (it.available) 0 else 1 }
                     ?: emptyList()
                 _state.value = _state.value.copy(peers = peers)
             }
@@ -440,20 +444,24 @@ class WifiDirect(context: Context) {
      */
     fun joinGroup(address: String, name: String = "", onResult: (Boolean) -> Unit = {}) {
         if (!validateForConnect(onResult)) return
+        // The address in the QR code may be empty or the masked placeholder
+        // Android 10+ reports for the phone's own P2P MAC. In that case the
+        // real address is learned from discovery instead.
+        val target = if (isUsableAddress(address)) address else ""
         val st = _state.value
         if (st.groupFormed) {
             // A leftover group from an earlier attempt (or our own old group
             // when this phone just showed its code) blocks a new connect.
             // It is removed on purpose: do not report that as a lost link.
             leavingGroupForJoin = true
-            removeGroupThen(800) { startConnectFlow(address, name, onResult) }
+            removeGroupThen(1000) { startConnectFlow(target, name, onResult) }
         } else {
-            startConnectFlow(address, name, onResult)
+            startConnectFlow(target, name, onResult)
         }
     }
 
     private fun startConnectFlow(address: String, name: String, onResult: (Boolean) -> Unit) {
-        if (address.isBlank()) {
+        if (!isUsableAddress(address)) {
             // The other phone's P2P address was not known yet (or the vendor
             // randomises it): find it by Wi-Fi Direct discovery instead.
             discoverFor(address, name, onResult)
@@ -588,6 +596,7 @@ class WifiDirect(context: Context) {
         val c = ensureChannel() ?: run { onResult(false); return }
         if (!hasPermission(appContext)) { onResult(false); return }
         clearConnectWatchdog()
+        if (!isUsableAddress(address)) { discoverFor(address, name, onResult); return }
         runCatching {
             val config = WifiP2pConfig().apply {
                 deviceAddress = address
@@ -620,7 +629,7 @@ class WifiDirect(context: Context) {
                     if (attempt < 3) {
                         handler.postDelayed(
                             { connectAttempt(address, name, attempt + 1, triedDiscovery, onResult) },
-                            1200
+                            1500
                         )
                     } else if (!triedDiscovery) {
                         discoverFor(address, name, onResult)
@@ -662,7 +671,7 @@ class WifiDirect(context: Context) {
                 if (peer != null) {
                     _state.value = _state.value.copy(message = "گوشی مقابل پیدا شد؛ در حال اتصال…")
                     connectAttempt(peer.address, name, 1, true, onResult)
-                } else if (round < 3) {
+                } else if (round < 4) {
                     discoverOnce()
                     next()
                 } else {
@@ -687,7 +696,7 @@ class WifiDirect(context: Context) {
 
     private fun matchPeer(address: String, name: String): WifiDirectPeer? {
         val list = _state.value.peers
-        if (address.isNotBlank()) {
+        if (isUsableAddress(address)) {
             list.firstOrNull { it.address.equals(address, ignoreCase = true) }?.let { return it }
         }
         if (name.isNotBlank()) {
@@ -699,7 +708,7 @@ class WifiDirect(context: Context) {
         }
         // Only one device around: that has to be the phone that showed the
         // code, even if the vendor hides or randomises its name/address.
-        return list.filter { it.available }.singleOrNull()
+        return list.filter { it.available }.singleOrNull() ?: list.singleOrNull()
     }
 
     fun removeGroup() {
@@ -802,6 +811,20 @@ class WifiDirect(context: Context) {
     }
 
     companion object {
+        /**
+         * Android 10+ replaces this phone's real P2P MAC address with this
+         * placeholder for third-party apps (AOSP WifiP2pServiceImpl
+         * ANONYMIZED_DEVICE_ADDRESS). It can never be used to connect.
+         */
+        private const val MASKED_ADDRESS = "02:00:00:00:00:00"
+
+        /** True when [address] is a real peer address usable in a connect(). */
+        fun isUsableAddress(address: String?): Boolean {
+            val a = address?.trim().orEmpty()
+            if (a.isEmpty() || a == MASKED_ADDRESS) return false
+            return Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$").matches(a)
+        }
+
         /** Android 13+ replaced location with the nearby-devices permission. */
         fun requiredPermission(): String =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
