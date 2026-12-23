@@ -94,14 +94,17 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
         }
     }
 
-    // Be ready to be joined straight away: the QR code carries a temporary
-    // local-only hotspot (SHAREit/Zapya style). If the hotspot cannot be
-    // opened, the phone stays discoverable for Wi-Fi Direct instead.
+    // Be ready to be joined straight away: the QR code carries the name and
+    // passphrase of this phone's Wi-Fi Direct group (joined like a normal
+    // Wi-Fi network). The temporary hotspot is only for phones without Wi-Fi
+    // Direct.
     LaunchedEffect(wifiOn, p2pGranted, hs.active) {
         if (!wifiOn) return@LaunchedEffect
         while (true) {
+            val st = runCatching { core.wifiDirect.state.value }.getOrNull()
             val hsState = core.hotspot.state.value
-            if (!hsState.active) core.prepareDirectLink()
+            val groupReady = st != null && st.groupFormed && st.groupOwner && st.groupSsid.isNotBlank()
+            if (!hsState.active && !groupReady) core.prepareDirectLink()
             delay(1500)
         }
     }
@@ -114,6 +117,7 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
     val payloadText = remember(
         token, nonce, state.settings.deviceName, state.settings.privateMode,
         wd.selfAddress, wd.selfName, wd.groupFormed, wd.groupOwner, wd.ownerIp, wifiOn,
+        wd.groupSsid, wd.groupPass,
         p2pGranted, hs.active, hs.ssid, hs.passphrase, hs.security
     ) {
         core.json.encodeToString(
@@ -325,6 +329,8 @@ fun QrScreen(core: Core, onBack: () -> Unit) {
                     when {
                         !wifiOn -> "برای اتصال، وای‌فای را روشن کن"
                         wd.supported && !p2pGranted -> "این بارکد را دستگاه مقابل اسکن کند · برای اتصال بدون مودم اجازهٔ «دستگاه‌های نزدیک» را بده"
+                        wd.groupFormed && wd.groupOwner && wd.groupSsid.isNotBlank() ->
+                            "آماده با وای‌فای مستقیم (بدون مودم) · دستگاه مقابل بارکد را اسکن کند"
                         hs.active -> "آماده با شبکهٔ موقت (بدون مودم) · دستگاه مقابل بارکد را اسکن کند"
                         p2pDiscoverable -> "آماده با وای‌فای دایرکت (بدون مودم) · دستگاه مقابل بارکد را اسکن کند"
                         wd.supported -> "در حال آماده‌سازی اتصال مستقیم… چند لحظه صبر کن و بعد اسکن کن"

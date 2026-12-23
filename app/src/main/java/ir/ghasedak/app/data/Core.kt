@@ -253,6 +253,10 @@ class Core(val context: Context) {
     private var directSetupJob: Job? = null
     @Volatile
     private var directSetupEndedAt: Long = 0L
+    // When a vendor forms the group but hides its Wi-Fi name/passphrase,
+    // rebuilding the group every few seconds would only cut the link. The
+    // phone stays discoverable by Wi-Fi Direct instead for a while.
+    private var groupNameMissingAt: Long = 0L
 
     @Volatile
     private var hotspotGateway: String = ""
@@ -1175,6 +1179,13 @@ class Core(val context: Context) {
         val p2pReady = wd != null && wd.groupFormed && wd.groupOwner
         val p2pSupported = wd != null && wd.supported && WifiDirect.hasPermission(context)
         val hsReady = hs != null && hs.active
+        // The Wi-Fi Direct group works as a normal Wi-Fi access point for the
+        // scanner (SSID + passphrase read from the group). This replaces the
+        // local-only hotspot, which on Samsung makes the system ask the user
+        // to turn off Wi-Fi and Wi-Fi Direct before it can start.
+        val groupSsid = wd?.groupSsid.orEmpty().trim()
+        val groupPass = wd?.groupPass.orEmpty().trim()
+        val groupReady = p2pReady && groupSsid.isNotBlank()
         // Android 10+ hides this phone's own P2P MAC (02:00:00:00:00:00) from
         // apps, so the code must never carry that placeholder as an address.
         // The phone is still joinable by Wi-Fi Direct discovery (the scanner
@@ -1184,15 +1195,30 @@ class Core(val context: Context) {
         // granted, before any group exists. Putting it in the code lets the
         // scanner find this phone by Wi-Fi Direct discovery.
         val p2pName = wd?.selfName.orEmpty()
-        // The link this phone is actually offering. The temporary local
-        // hotspot is the primary QR link (SHAREit/Zapya style): the scanner
-        // joins it with the SSID/password from the code. Wi-Fi Direct is the
-        // fallback, where the phone stays discoverable and the scanner finds
-        // it by name.
+        // The link this phone is actually offering. A group owner publishes
+        // its Wi-Fi name/passphrase (joined like a normal Wi-Fi, link "group");
+        // a temporary hotspot is only the fallback for phones without Wi-Fi
+        // Direct; otherwise the phone stays discoverable by its P2P name.
         val link = when {
+            groupReady -> "group"
             hsReady -> "hs"
             p2pReady && (p2pAddress.isNotBlank() || p2pName.isNotBlank()) -> "p2p"
             p2pSupported && p2pName.isNotBlank() -> "p2p"
+            else -> ""
+        }
+        val offeredSsid = when {
+            groupReady -> groupSsid
+            hsReady -> hs?.ssid.orEmpty()
+            else -> ""
+        }
+        val offeredPass = when {
+            groupReady -> groupPass
+            hsReady -> hs?.passphrase.orEmpty()
+            else -> ""
+        }
+        val offeredSecurity = when {
+            groupReady -> if (groupPass.isBlank()) "open" else "wpa2"
+            hsReady -> hs?.security.orEmpty()
             else -> ""
         }
         val extras = if (p2pReady) {
@@ -1214,9 +1240,9 @@ class Core(val context: Context) {
             ips = ips,
             p2p = if (p2pReady) p2pAddress else "",
             pn = p2pName,
-            hs = if (hsReady) hs?.ssid.orEmpty() else "",
-            hp = if (hsReady) hs?.passphrase.orEmpty() else "",
-            hz = if (hsReady) hs?.security.orEmpty() else "",
+            hs = offeredSsid,
+            hp = offeredPass,
+            hz = offeredSecurity,
             link = link
         )
     }
@@ -1528,16 +1554,17 @@ class Core(val context: Context) {
 
     /**
      * Called from the QR screen: makes this phone joinable the SHAREit/Zapya
-     * way, with the temporary local-only hotspot first:
+     * way, with no router and no temporary hotspot:
      *
-     * 1) Wi-Fi Direct groups are not used for the QR code any more. On Android
-     *    10+ the system hides this phone's own P2P MAC address from apps
-     *    (it reports 02:00:00:00:00:00), so a scanner can never call connect()
-     *    on the group owner. A formed group owner is also not discoverable.
-     * 2) The hotspot name and password go into the QR code; the scanner joins
-     *    it (Android asks once) and says hello over that private network.
-     * 3) If the hotspot cannot be opened, the phone stays discoverable and the
-     *    scanner finds it by Wi-Fi Direct discovery instead.
+     * 1) This phone becomes the owner of a Wi-Fi Direct group. The group's
+     *    Wi-Fi name and passphrase go into the QR code (link "group") and
+     *    the scanner joins as a Wi-Fi Direct client. Starting the system
+     *    local-only hotspot made Samsung ask to turn off Wi-Fi/Wi-Fi Direct,
+     *    which killed the link, so it is not used while Wi-Fi Direct exists.
+     * 2) If the vendor hides the group name or the phone has no Wi-Fi Direct,
+     *    the phone stays discoverable and the code is marked "p2p" so the
+     *    scanner finds it by Wi-Fi Direct discovery; the hotspot ("hs") is
+     *    only the last resort for phones without Wi-Fi Direct at all.
      */
     fun prepareDirectLink() {
         runCatching {
@@ -1556,33 +1583,57 @@ class Core(val context: Context) {
             if (!Net.wifiEnabled(context)) return
             val hs = runCatching { hotspot.state.value }.getOrNull()
             if (hs?.active == true) return
-            // A Wi-Fi Direct group left over from an earlier build (or the
-            // old auto-group behaviour) blocks the hotspot and hides this
-            // phone from discovery. Do not tear down a live link though.
             val wd = runCatching { wifiDirect.state.value }.getOrNull()
-            if (wd != null && wd.groupFormed) {
-                val linkedRecently = _connectedPeers.value.values.any {
-                    System.currentTimeMillis() - it < 60_000
+            // SHAREit way, without the system hotspot: this phone becomes the
+            // owner of a Wi-Fi Direct group and its Wi-Fi name/passphrase go
+            // into the QR code. The scanner joins that Wi-Fi like any other
+            // network. Starting the local-only hotspot instead made Samsung
+            // ask "Turn off STA, Wi-Fi Direct?" and turning that off killed
+            // Wi-Fi, so it is never used while Wi-Fi Direct exists.
+            if (wd != null && wd.supported && WifiDirect.hasPermission(context) &&
+                System.currentTimeMillis() - groupNameMissingAt > 30_000
+            ) {
+                withContext(Dispatchers.Main) { runCatching { wifiDirect.ensureGroup() } }
+                repeat(14) {
+                    val st = runCatching { wifiDirect.state.value }.getOrNull()
+                    if (st != null && st.groupFormed && st.groupOwner && st.groupSsid.isNotBlank()) return
+                    if (!Net.wifiEnabled(context)) return
+                    if (it % 3 == 2) {
+                        withContext(Dispatchers.Main) {
+                            runCatching { wifiDirect.requestGroup() }
+                            runCatching { wifiDirect.refresh() }
+                            runCatching { wifiDirect.ensureGroup() }
+                        }
+                    }
+                    delay(500)
                 }
-                if (!wd.groupOwner && linkedRecently) return
-                withContext(Dispatchers.Main) { runCatching { wifiDirect.removeGroup() } }
-                delay(700)
+                val st = runCatching { wifiDirect.state.value }.getOrNull()
+                if (st != null && st.groupFormed && st.groupOwner && st.groupSsid.isBlank()) {
+                    // The group formed but this vendor does not expose its
+                    // name/passphrase. Leave the group so the phone is
+                    // discoverable again and the scanner can find it by
+                    // Wi-Fi Direct discovery, and do not rebuild it in a loop.
+                    groupNameMissingAt = System.currentTimeMillis()
+                    withContext(Dispatchers.Main) {
+                        runCatching { wifiDirect.removeGroup() }
+                    }
+                    delay(500)
+                }
+                if (Net.wifiEnabled(context)) {
+                    withContext(Dispatchers.Main) {
+                        runCatching { wifiDirect.refresh() }
+                        runCatching { wifiDirect.discover() }
+                    }
+                }
+                return
             }
-            if (!Net.wifiEnabled(context)) return
+            // Only phones without Wi-Fi Direct at all use the old temporary
+            // hotspot as the last resort.
             withContext(Dispatchers.Main) { runCatching { hotspot.start() } }
-            repeat(16) {
+            repeat(12) {
                 if (hotspot.state.value.active) return
                 if (!Net.wifiEnabled(context)) return
                 delay(500)
-            }
-            // No hotspot on this phone (another hotspot is on, or the radio
-            // refused): stay discoverable so the scanner still finds us via
-            // Wi-Fi Direct discovery.
-            if (Net.wifiEnabled(context) && WifiDirect.hasPermission(context)) {
-                withContext(Dispatchers.Main) {
-                    runCatching { wifiDirect.refresh() }
-                    runCatching { wifiDirect.discover() }
-                }
             }
         } finally {
             directSetupEndedAt = System.currentTimeMillis()
@@ -1694,11 +1745,15 @@ class Core(val context: Context) {
             }
         }
 
-        // 2) What this code offers. The QR phone offers a temporary local
-        //    hotspot first; when it could not open one it stays discoverable
-        //    and the code is marked "p2p" with its Wi-Fi Direct name.
-        val hotspotOffered = payload.hs.isNotBlank()
-        val p2pOffered = WifiDirect.isUsableAddress(payload.p2p) ||
+        // 2) What this code offers. The QR phone is the owner of a Wi-Fi
+        //    Direct group ("group", SHAREit style) and this phone joins it as
+        //    a client by Wi-Fi Direct. A temporary local hotspot ("hs") is
+        //    only for phones without Wi-Fi Direct; "p2p" means the other
+        //    phone is discoverable and waits for us to find it.
+        val groupOffered = payload.link == "group"
+        val hotspotOffered = payload.hs.isNotBlank() && !groupOffered
+        val p2pOffered = groupOffered ||
+            WifiDirect.isUsableAddress(payload.p2p) ||
             payload.link == "p2p" ||
             (payload.link.isBlank() && payload.pn.isNotBlank())
         if ((hotspotOffered || p2pOffered) && !WifiDirect.hasPermission(context)) {
@@ -1744,16 +1799,20 @@ class Core(val context: Context) {
         val groupUp = runCatching { wifiDirect.state.value.groupFormed }.getOrDefault(false)
         return QrConnectResult.Failed(
             when {
+                !p2pOffered && !hotspotOffered && payload.link == "group" ->
+                    "گوشی مقابل هنوز شبکهٔ مستقیمش را آماده نکرده. چند لحظه صبر کن و دوباره اسکن کن."
                 !p2pOffered && !hotspotOffered && payload.link == "hs" ->
                     "گوشی مقابل هنوز شبکهٔ موقتش را آماده نکرده. چند لحظه صبر کن و دوباره اسکن کن."
                 !p2pOffered && !hotspotOffered && payload.link == "p2p" ->
                     "گوشی مقابل هنوز وای‌فای دایرکتش را آماده نکرده. چند لحظه صبر کن و دوباره اسکن کن."
                 groupUp ->
                     "به گوشی مقابل وصل شدی، ولی قاصدک آن جواب نداد. برنامهٔ قاصدک را روی گوشی مقابل باز کن و دوباره اسکن کن."
+                groupOffered ->
+                    "به وای‌فای مستقیم گوشی مقابل وصل نشدی. صفحهٔ «بارکد من» روی گوشی مقابل باز باشد، وای‌فای هر دو روشن باشد و دوباره اسکن کن."
                 triedHotspot && triedP2p ->
-                    "به شبکهٔ موقت و وای‌فای دایرکت گوشی مقابل وصل نشد. صفحهٔ «بارکد من» روی گوشی مقابل باز باشد، وای‌فای هر دو روشن باشد و دوباره اسکن کن."
+                    "به شبکهٔ مستقیم گوشی مقابل وصل نشدی. صفحهٔ «بارکد من» روی گوشی مقابل باز باشد، وای‌فای هر دو روشن باشد و دوباره اسکن کن."
                 triedHotspot ->
-                    "به شبکهٔ موقت گوشی مقابل وصل نشد. در پنجره‌ای که اندروید باز می‌کند «اتصال» را بزن و دوباره اسکن کن."
+                    "به شبکهٔ مستقیم گوشی مقابل وصل نشدی. در پنجره‌ای که اندروید باز می‌کند «اتصال» را بزن و دوباره اسکن کن."
                 triedP2p ->
                     "به وای‌فای دایرکت گوشی مقابل وصل نشد. روی هر دو گوشی وای‌فای روشن باشد، صفحهٔ «بارکد من» روی گوشی مقابل باز باشد و دوباره اسکن کن."
                 else ->

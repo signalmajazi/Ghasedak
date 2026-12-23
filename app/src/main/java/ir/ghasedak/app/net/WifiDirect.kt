@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
+import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import android.net.wifi.WpsInfo
@@ -43,7 +44,14 @@ data class WifiDirectState(
     /** This phone's own Wi-Fi Direct device address (goes into the QR code). */
     val selfAddress: String = "",
     /** This phone's Wi-Fi Direct device name (fallback when addresses differ). */
-    val selfName: String = ""
+    val selfName: String = "",
+    /**
+     * Name and passphrase of the Wi-Fi network this phone hosts as group
+     * owner. Android 10+ hides the group owner's P2P MAC, so this is how the
+     * scanner joins: exactly like joining a normal Wi-Fi network.
+     */
+    val groupSsid: String = "",
+    val groupPass: String = ""
 )
 
 /**
@@ -284,9 +292,40 @@ class WifiDirect(context: Context) {
         val c = ensureChannel() ?: return
         if (!hasPermission(appContext)) return
         requestDeviceInfo()
+        requestGroup()
         runCatching {
             m.requestConnectionInfo(c) { info: WifiP2pInfo? ->
                 applyInfo(info)
+            }
+        }
+    }
+
+    /**
+     * Reads the group owner's Wi-Fi name and passphrase. The scanner puts
+     * these in the QR code and joins the group like a normal Wi-Fi network,
+     * which works on Android 10+ where the owner's P2P MAC is hidden.
+     */
+    fun requestGroup() {
+        val m = manager ?: return
+        val c = ensureChannel() ?: return
+        if (!hasPermission(appContext)) return
+        runCatching {
+            m.requestGroupInfo(c) { group: WifiP2pGroup? ->
+                if (group == null) {
+                    if (!_state.value.groupFormed) {
+                        _state.value = _state.value.copy(groupSsid = "", groupPass = "")
+                    }
+                } else {
+                    val st = _state.value
+                    val owner = group.isGroupOwner || st.groupOwner
+                    val ssid = group.networkName?.trim()?.trim('"').orEmpty()
+                    val pass = group.passphrase?.trim()?.trim('"').orEmpty()
+                    _state.value = st.copy(
+                        groupOwner = owner,
+                        groupSsid = if (owner) ssid else st.groupSsid,
+                        groupPass = if (owner) pass else st.groupPass
+                    )
+                }
             }
         }
     }
@@ -327,6 +366,8 @@ class WifiDirect(context: Context) {
                     ownerIp = null,
                     selfIp = null,
                     registered = false,
+                    groupSsid = "",
+                    groupPass = "",
                     message = null
                 )
                 if (leavingGroupForJoin) {
@@ -355,7 +396,12 @@ class WifiDirect(context: Context) {
         )
         if (!previousFormed) {
             requestDeviceInfo()
+            requestGroup()
+            handler.postDelayed({ requestGroup() }, 800)
             onGroupFormed?.invoke(info!!, selfIp)
+        } else if (owner) {
+            // The owner's name/passphrase may arrive a moment after the group.
+            requestGroup()
         }
     }
 
@@ -421,7 +467,8 @@ class WifiDirect(context: Context) {
                     groupAttempts = 0
                     _state.value = _state.value.copy(message = "گروه ساخته شد؛ گوشی مقابل را جست‌وجو کن")
                     requestDeviceInfo()
-                    handler.postDelayed({ requestInfo(); requestDeviceInfo() }, 800)
+                    requestInfo()
+                    handler.postDelayed({ requestInfo(); requestGroup(); requestDeviceInfo() }, 800)
                 }
 
                 override fun onFailure(reason: Int) {
@@ -505,6 +552,8 @@ class WifiDirect(context: Context) {
                     ownerIp = null,
                     selfIp = null,
                     registered = false,
+                    groupSsid = "",
+                    groupPass = "",
                     message = null
                 )
             }
@@ -726,6 +775,8 @@ class WifiDirect(context: Context) {
                         ownerIp = null,
                         selfIp = null,
                         registered = false,
+                        groupSsid = "",
+                        groupPass = "",
                         message = "اتصال قطع شد"
                     )
                     onGroupLost?.invoke()
