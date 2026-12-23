@@ -298,9 +298,21 @@ object Net {
         // interface (which needs no Network object) keeps it off the SIM and
         // the home Wi-Fi route, so 192.168.49.1 is reached.
         if (net == null && target != null && target.isNotBlank() && isP2pAddress(target)) {
-            p2pInterface()?.let { nif -> runCatching { plain.setNetworkInterface(nif) } }
+            p2pLocalAddress()?.let { local ->
+                runCatching { plain.bind(java.net.InetSocketAddress(local, 0)) }
+            }
         }
         return plain
+    }
+
+    /** Our own IPv4 address on the Wi-Fi Direct interface, if a group is up. */
+    fun p2pLocalAddress(): InetAddress? {
+        val nif = p2pInterface() ?: return null
+        return runCatching {
+            nif.inetAddresses.toList().firstOrNull {
+                it is Inet4Address && it.isSiteLocalAddress && !it.isLoopbackAddress
+            }
+        }.getOrNull()
     }
 
     /** The Wi-Fi Direct interface (p2p0 / p2p-wlan0-0) while a group is up. */
